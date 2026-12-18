@@ -32,6 +32,13 @@ import { useAuth } from '@/hooks/useAuth';
 import { canManageStaffSession, sessionHourlyRatePaise } from '@/lib/staffSessionRules';
 import { serializeCsv } from '@/lib/csv';
 import {
+  formatPaiseAsRupees,
+  getOwnPendingPaise,
+  groupPendingBookings,
+  type PendingCustomerGroup,
+  type PendingPaymentBookingLike,
+} from '@/lib/pendingPayments';
+import {
   filterStaffBookings,
   isActiveStaffBooking,
   staffBookingDateInIST,
@@ -53,7 +60,7 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
   const [selectedBookingForGrid, setSelectedBookingForGrid] = useState<any | null>(null);
   const [extendStation, setExtendStation] = useState<any | null>(null);
   const [endSessionTarget, setEndSessionTarget] = useState<EndSessionTarget | null>(null);
-  const [settleBookingTarget, setSettleBookingTarget] = useState<any | null>(null);
+  const [settleCustomerGroup, setSettleCustomerGroup] = useState<PendingCustomerGroup<PendingPaymentBookingLike> | null>(null);
   const [updatingPlayerBookingId, setUpdatingPlayerBookingId] = useState<string | null>(null);
   const [liveCategoryPickerOpen, setLiveCategoryPickerOpen] = useState(false);
   const [walkInOpen, setWalkInOpen] = useState(false);
@@ -312,6 +319,7 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
   const getIsToday = (booking: any) => staffBookingDateInIST(booking, 'UPCOMING') === todayIST;
   const getIsSessionActive = isActiveStaffBooking;
   const filteredBookings = filterStaffBookings(bookings, view, { kind: dateScope, date: selectedDate, from: rangeFrom, to: rangeTo, today: todayIST });
+  const pendingCustomerGroups = view === 'PENDING' ? groupPendingBookings(filteredBookings) : [];
   const downloadHistory = () => {
     const rows: Array<Array<string | number | null | undefined>> = [
       ['Booking Ref', 'Station', 'Facility', 'Customer', 'Phone', 'Start (IST)', 'Completed (IST)', 'Duration (minutes)', 'Amount (INR)', 'Payment Method'],
@@ -358,7 +366,9 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
               {view === 'ACTIVE' ? 'In Sessions' : view === 'UPCOMING' ? 'Online Booking' : view === 'PENDING' ? 'Pending Payments' : 'History'}
             </h1>
             <Badge variant={view === 'PENDING' ? 'warning' : 'accent'} size="sm" className="font-mono whitespace-nowrap shrink-0">
-              {filteredBookings.length} {view === 'ACTIVE' ? 'In Session' : view === 'UPCOMING' ? 'Upcoming' : view === 'PENDING' ? 'Pending' : 'Completed'}
+              {view === 'PENDING'
+                ? `${pendingCustomerGroups.length} ${pendingCustomerGroups.length === 1 ? 'Customer' : 'Customers'} · ${filteredBookings.length} ${filteredBookings.length === 1 ? 'Bill' : 'Bills'}`
+                : `${filteredBookings.length} ${view === 'ACTIVE' ? 'In Session' : view === 'UPCOMING' ? 'Upcoming' : 'Completed'}`}
             </Badge>
             {view === 'UPCOMING' && nearUpcomingBookings.length > 0 && (
               <Badge
@@ -652,6 +662,141 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
               </div>
             ))}
           </div>
+        ) : view === 'PENDING' ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
+            {pendingCustomerGroups.map((group) => {
+              const previewBills = group.bookings.slice(0, 3);
+              const extraBillsCount = Math.max(0, group.bookings.length - previewBills.length);
+
+              const formatGroupTime = (iso?: string | null) => {
+                if (!iso) return '—';
+                const d = new Date(iso);
+                if (Number.isNaN(d.getTime())) return '—';
+                const itemDateIST = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+                const yesterdayIST = new Date(currentTime - 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', {
+                  timeZone: 'Asia/Kolkata',
+                });
+                const timePart = d.toLocaleTimeString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                  hour12: true,
+                });
+                if (itemDateIST === todayIST) return `Today, ${timePart}`;
+                if (itemDateIST === yesterdayIST) return `Yesterday, ${timePart}`;
+                const datePart = d.toLocaleDateString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  day: 'numeric',
+                  month: 'short',
+                });
+                return `${datePart}, ${timePart}`;
+              };
+
+              return (
+                <Card
+                  key={group.groupKey}
+                  glass
+                  onClick={() => setSettleCustomerGroup(group)}
+                  className="p-5 sm:p-6 border border-amber-500/35 hover:border-amber-400/70 bg-ds-surface/65 transition-all flex flex-col justify-between relative overflow-hidden cursor-pointer group"
+                >
+                  <div className="space-y-4">
+                    {/* Header: Pending Bills Count + Latest Activity */}
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge
+                        variant="warning"
+                        size="sm"
+                        className="font-mono text-[10px] uppercase tracking-wider shrink-0 bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold"
+                      >
+                        ⏳ {group.sessionCount} {group.sessionCount === 1 ? 'PENDING BILL' : 'UNPAID SESSIONS'}
+                      </Badge>
+                      <span suppressHydrationWarning className="text-[10px] font-mono text-ds-text-dim truncate">
+                        {formatGroupTime(group.latestActivityAt)}
+                      </span>
+                    </div>
+
+                    {/* Customer Identity & Total Pending Amount */}
+                    <div className="p-3.5 sm:p-4 rounded-xl bg-ds-dark/90 border border-ds-border space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[9px] uppercase font-mono text-ds-text-dim block">Player</span>
+                          <h3 className="text-base sm:text-lg font-heading font-black text-white truncate group-hover:text-amber-200 transition-colors">
+                            {group.customerName}
+                          </h3>
+                          <span className="text-[11px] font-mono text-ds-text-dim block truncate">
+                            {group.customerPhone || group.customerEmail || 'Walk-in Guest'}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="text-[9px] uppercase font-mono text-ds-text-dim block">Total Pending</span>
+                          <span className="text-xl sm:text-2xl font-mono font-black text-amber-300 tracking-tight">
+                            ₹{formatPaiseAsRupees(group.totalDuePaise)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {group.syndicatePass && (
+                        <div className="flex items-center justify-between text-[11px] font-heading font-bold text-purple-200 bg-purple-950/40 border border-purple-500/30 px-2.5 py-1 rounded-lg">
+                          <span className="flex items-center gap-1.5 truncate">
+                            <Crown className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                            <span className="truncate">{group.syndicatePass.planName}</span>
+                          </span>
+                          <span className="font-mono text-cyan-300 font-bold shrink-0">
+                            {group.syndicatePass.remainingHours}h left
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Compact Pending Sessions Preview */}
+                      <div className="space-y-1.5 pt-2 border-t border-ds-border/50">
+                        {previewBills.map((item) => {
+                          const itemPaise = getOwnPendingPaise(item);
+                          return (
+                            <div key={item.id} className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                              <div className="min-w-0 flex items-center gap-1.5 text-ds-text-muted truncate">
+                                <span className="text-white font-bold shrink-0">{item.stationName}</span>
+                                <span>•</span>
+                                <span suppressHydrationWarning className="truncate">
+                                  {formatGroupTime(item.session?.endedAt || item.startTime || item.updatedAt)}
+                                </span>
+                              </div>
+                              <span className="text-amber-300 font-bold shrink-0">
+                                ₹{formatPaiseAsRupees(itemPaise)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                        {extraBillsCount > 0 && (
+                          <div className="text-[10px] font-mono text-cyan-300 pt-0.5">
+                            +{extraBillsCount} more pending {extraBillsCount === 1 ? 'session' : 'sessions'} — click to view all
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bottom Action Button */}
+                  <div className="pt-3.5 mt-3.5 border-t border-ds-border/60 flex items-center justify-between gap-2">
+                    <Button
+                      variant="accent"
+                      size="sm"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSettleCustomerGroup(group);
+                      }}
+                      className="flex-1 justify-center text-xs font-bold bg-amber-500 hover:bg-amber-400 text-black shadow-md shadow-amber-500/20"
+                    >
+                      <CreditCard className="w-3.5 h-3.5 mr-1.5" />
+                      <span>
+                        {group.sessionCount > 1
+                          ? `View History & Settle (₹${formatPaiseAsRupees(group.totalDuePaise)})`
+                          : `Complete Payment (₹${formatPaiseAsRupees(group.totalDuePaise)})`}
+                      </span>
+                    </Button>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
             {filteredBookings.map((b) => {
@@ -694,9 +839,7 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
                       </span>
                       <Badge
                         variant={
-                          view === 'PENDING'
-                            ? 'warning'
-                            : countdown?.isOverdue || isSlotDue
+                          countdown?.isOverdue || isSlotDue
                             ? 'default'
                             : countdown?.isCriticalEnding || isSlotNear
                             ? 'warning'
@@ -712,18 +855,14 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
                         }
                         size="sm"
                         className={`font-mono text-[10px] uppercase tracking-wider shrink-0 ${
-                          view === 'PENDING'
-                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold'
-                            : countdown?.isOverdue || isSlotDue
+                          countdown?.isOverdue || isSlotDue
                             ? 'bg-rose-500/20 text-rose-300 border border-rose-500/50 animate-pulse font-bold'
                             : isSlotNear
                             ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
                             : ''
                         }`}
                       >
-                        {view === 'PENDING'
-                          ? '⏳ PENDING PAYMENT'
-                          : countdown?.isOverdue
+                        {countdown?.isOverdue
                           ? '🚨 OVERDUE'
                           : isSlotDue
                           ? '🚨 DUE NOW'
@@ -837,9 +976,7 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
                         </div>
                         <div className="text-right shrink-0">
                           <span className="text-[9px] uppercase font-mono text-ds-text-dim block">
-                            {view === 'PENDING'
-                              ? 'Amount Due'
-                              : isSessionActive
+                            {isSessionActive
                               ? countdown?.isOverdue
                                 ? 'Extra Time'
                                 : 'Time Left'
@@ -849,11 +986,7 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
                               ? 'Slot Starts In'
                               : 'Window'}
                           </span>
-                          {view === 'PENDING' ? (
-                            <span className="text-base sm:text-lg font-mono font-black text-amber-300 tracking-tight">
-                              ₹{(b.totalPricePaise / 100).toFixed(0)}
-                            </span>
-                          ) : isSessionActive && countdown ? (
+                          {isSessionActive && countdown ? (
                             <span
                               className={`text-base sm:text-lg font-mono font-black tracking-tight ${
                                 countdown.isOverdue
@@ -975,16 +1108,6 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
                       </>
                     ) : isSessionActive ? (
                       <span className="text-xs text-ds-text-muted">Managed by {b.staffName || 'another staff member'}</span>
-                    ) : view === 'PENDING' ? (
-                      <Button
-                        variant="accent"
-                        size="sm"
-                        onClick={() => setSettleBookingTarget(b)}
-                        className="flex-1 justify-center text-xs font-bold bg-amber-500 hover:bg-amber-400 text-black shadow-md shadow-amber-500/20"
-                      >
-                        <CreditCard className="w-3.5 h-3.5 mr-1" />
-                        <span>Complete Payment</span>
-                      </Button>
                     ) : b.status === 'CONFIRMED' ? (
                       <Button
                         variant={isSlotNear || isSlotDue ? 'accent' : 'outline'}
@@ -1034,6 +1157,19 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
           </div>
         )
       }
+
+      {/* ─── SETTLE PENDING PAYMENT MODAL ─── */}
+      <SettlePendingPaymentModal
+        isOpen={!!settleCustomerGroup}
+        onClose={() => setSettleCustomerGroup(null)}
+        customerGroup={settleCustomerGroup}
+        onViewBookingDetails={(b) => setSelectedBookingForGrid(b)}
+        onSuccess={() => {
+          setSettleCustomerGroup(null);
+          setSelectedBookingForGrid(null);
+          loadBookings(true);
+        }}
+      />
 
       {/* ─── STATION GRID VIEW MODAL ("thats grid view here") ─── */}
       {selectedBookingForGrid && (
@@ -1321,18 +1457,6 @@ export function StaffBookingsView({ view }: { view: StaffBookingView }) {
         stations={walkInStations}
         onSuccess={() => {
           setEndSessionTarget(null);
-          setSelectedBookingForGrid(null);
-          loadBookings(true);
-        }}
-      />
-
-      {/* ─── SETTLE PENDING PAYMENT MODAL ─── */}
-      <SettlePendingPaymentModal
-        isOpen={!!settleBookingTarget}
-        onClose={() => setSettleBookingTarget(null)}
-        booking={settleBookingTarget}
-        onSuccess={() => {
-          setSettleBookingTarget(null);
           setSelectedBookingForGrid(null);
           loadBookings(true);
         }}

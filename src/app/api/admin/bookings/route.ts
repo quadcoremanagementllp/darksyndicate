@@ -41,8 +41,8 @@ export async function GET(req: NextRequest) {
         throw new ValidationError('Invalid booking date');
       }
       const timestamp = { gte: range.start, lt: range.end };
-      dayFilter = status === 'COMPLETED'
-        ? { OR: [{ session: { is: { endedAt: timestamp } } }, { updatedAt: timestamp }] }
+      dayFilter = status === 'COMPLETED' || paymentStatus === 'PENDING'
+        ? { OR: [{ session: { is: { endedAt: timestamp } } }, { updatedAt: timestamp }, { startTime: timestamp }] }
         : { startTime: timestamp };
     } else if (from || to) {
       let range: ReturnType<typeof staffBookingDateRange>;
@@ -52,8 +52,8 @@ export async function GET(req: NextRequest) {
         throw new ValidationError('Invalid booking date range');
       }
       const timestamp = { ...(range.start ? { gte: range.start } : {}), ...(range.end ? { lt: range.end } : {}) };
-      dayFilter = status === 'COMPLETED'
-        ? { OR: [{ session: { is: { endedAt: timestamp } } }, { updatedAt: timestamp }] }
+      dayFilter = status === 'COMPLETED' || paymentStatus === 'PENDING'
+        ? { OR: [{ session: { is: { endedAt: timestamp } } }, { updatedAt: timestamp }, { startTime: timestamp }] }
         : { startTime: timestamp };
     }
 
@@ -65,7 +65,11 @@ export async function GET(req: NextRequest) {
           staff: { select: { id: true, firstName: true, lastName: true, role: true } },
         },
       },
-      payments: { orderBy: { createdAt: 'desc' as const }, take: 5 },
+      payments: {
+        include: { refunds: { where: { status: 'COMPLETED' as const } } },
+        orderBy: { createdAt: 'desc' as const },
+        take: 20,
+      },
     };
 
     const whereConditions: Prisma.BookingWhereInput[] = [];
@@ -399,6 +403,26 @@ export async function GET(req: NextRequest) {
         };
       }
 
+      const pendingPaymentSum = (booking.payments || [])
+        .filter((p) => p.status === 'PENDING')
+        .reduce((sum, p) => sum + p.amountPaise, 0);
+      const netCompletedPaidPaise = (booking.payments || [])
+        .filter((p) => ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(p.status))
+        .reduce(
+          (sum, p) =>
+            sum + p.amountPaise - (p.refunds?.reduce((rSum, r) => rSum + r.amountPaise, 0) || 0),
+          0
+        );
+      const ownPendingPaise = isPassRedeemed
+        ? 0
+        : pendingPaymentSum > 0
+        ? pendingPaymentSum
+        : booking.status === 'PENDING'
+        ? Math.max(0, booking.totalPricePaise - netCompletedPaidPaise)
+        : 0;
+      const resolvedPaymentStatus =
+        pendingPaymentSum > 0 ? 'PENDING' : booking.payments[0]?.status || 'UNPAID';
+
       return {
         id: booking.id,
         bookingRef: booking.bookingRef,
@@ -415,6 +439,7 @@ export async function GET(req: NextRequest) {
         endTime: booking.endTime,
         durationMinutes: booking.durationMinutes,
         totalPricePaise: isPassRedeemed ? 0 : booking.totalPricePaise,
+        ownPendingPaise,
         isPassRedeemed,
         membershipPlanName: booking.membershipPlanName || (isPassRedeemed ? (matchedPass?.planNameSnapshot || 'VIP Black Card') : null),
         status: effectiveStatus,
@@ -424,7 +449,7 @@ export async function GET(req: NextRequest) {
         staffName,
         staffId: booking.session?.staffId || null,
         paymentId: booking.payments[0]?.id || null,
-        paymentStatus: booking.payments[0]?.status || 'UNPAID',
+        paymentStatus: resolvedPaymentStatus,
         paymentMethod: displayPaymentMethod,
         hasPassDeductionRecord,
         isPassCoveredSession,
@@ -433,7 +458,7 @@ export async function GET(req: NextRequest) {
         priorUnpaidPaise,
         hasTransferredTab: priorPendingTabs.length > 0,
         isPayOnExit: Boolean(isWalkIn || priorPendingTabs.length > 0 || booking.notes?.includes('[PAY ON EXIT]')),
-        unpaidPaise: (booking.payments[0]?.status === 'PENDING' ? booking.totalPricePaise : 0) + priorUnpaidPaise,
+        unpaidPaise: ownPendingPaise + priorUnpaidPaise,
         createdAt: booking.createdAt,
         updatedAt: booking.updatedAt,
         gameTitle: finalGameTitle,

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -12,28 +12,102 @@ import {
   CheckCircle2,
   Clock,
   Maximize2,
-  AlertCircle,
-  Gamepad2,
-  User,
+  CheckSquare,
+  Square,
+  Info,
+  Crown,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/Toast';
 import { QrPaymentModal } from '@/components/staff/QrPaymentModal';
 import { calculateSessionCheckout } from '@/lib/sessionCheckout';
+import {
+  formatPaiseAsRupees,
+  getOwnPendingPaise,
+  type PendingCustomerGroup,
+  type PendingPaymentBookingLike,
+} from '@/lib/pendingPayments';
 
 interface SettlePendingPaymentModalProps {
   isOpen: boolean;
   onClose: () => void;
-  booking: any | null;
+  booking?: PendingPaymentBookingLike | null;
+  customerGroup?: PendingCustomerGroup<PendingPaymentBookingLike> | null;
+  onViewBookingDetails?: (booking: PendingPaymentBookingLike) => void;
   onSuccess: () => void;
 }
 
-export function SettlePendingPaymentModal({
-  isOpen,
+function formatPendingSessionDate(booking: PendingPaymentBookingLike): string {
+  const raw = booking.session?.endedAt || booking.startTime || booking.updatedAt || booking.createdAt;
+  if (!raw) return '—';
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return '—';
+
+  const now = new Date();
+  const todayIST = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const yesterdayIST = new Date(now.getTime() - 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', {
+    timeZone: 'Asia/Kolkata',
+  });
+  const itemDateIST = date.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const timeStr = date.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+
+  if (itemDateIST === todayIST) return `Today, ${timeStr}`;
+  if (itemDateIST === yesterdayIST) return `Yesterday, ${timeStr}`;
+  const dateStr = date.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short',
+  });
+  return `${dateStr}, ${timeStr}`;
+}
+
+function computeDueRupees(
+  bills: PendingPaymentBookingLike[],
+  mode: 'standard' | 'discount' | 'offered',
+  input: string
+): number {
+  const gross = bills.reduce((sum, b) => sum + getOwnPendingPaise(b), 0);
+  if (mode === 'standard') return Math.round(gross) / 100;
+  const valid = /^\d+(?:\.\d{1,2})?$/.test(input.trim());
+  if (!valid) return Math.round(gross) / 100;
+  const entered = Math.round(Number(input) * 100);
+  try {
+    const res = calculateSessionCheckout(
+      gross,
+      0,
+      mode === 'discount' ? { discountPaise: entered } : { finalPricePaise: entered }
+    );
+    return Math.round(res.duePaise) / 100;
+  } catch {
+    return Math.round(gross) / 100;
+  }
+}
+
+interface InnerProps {
+  onClose: () => void;
+  allBills: PendingPaymentBookingLike[];
+  displayName: string;
+  displayPhone: string;
+  syndicatePass?: NonNullable<PendingCustomerGroup['syndicatePass']> | null;
+  onViewBookingDetails?: (booking: PendingPaymentBookingLike) => void;
+  onSuccess: () => void;
+}
+
+function SettlePendingPaymentContent({
   onClose,
-  booking,
+  allBills,
+  displayName,
+  displayPhone,
+  syndicatePass,
+  onViewBookingDetails,
   onSuccess,
-}: SettlePendingPaymentModalProps) {
+}: InnerProps) {
   const [submitting, setSubmitting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => allBills.map((b) => b.id));
   const [settleMethod, setSettleMethod] = useState<'CASH' | 'UPI' | 'SPLIT'>('CASH');
   const [splitCash, setSplitCash] = useState('');
   const [splitUpi, setSplitUpi] = useState('');
@@ -43,19 +117,25 @@ export function SettlePendingPaymentModal({
   const [priceInput, setPriceInput] = useState('');
   const toast = useToast();
 
-  const originalPricePaise = booking?.totalPricePaise || 0;
-  const alreadyPaidPaise = 0; // For pending bookings, balance is due
+  const selectedBills = useMemo(
+    () => allBills.filter((b) => selectedIds.includes(b.id)),
+    [allBills, selectedIds]
+  );
 
-  const priorTabs = booking?.priorPendingTabs || [];
-  const priorTabsPaise =
-    booking?.priorUnpaidPaise !== undefined
-      ? booking.priorUnpaidPaise
-      : priorTabs.reduce((sum: number, t: any) => sum + t.amountPaise, 0);
+  const selectedGrossPaise = useMemo(
+    () => selectedBills.reduce((sum, b) => sum + getOwnPendingPaise(b), 0),
+    [selectedBills]
+  );
+
+  const totalAllPaise = useMemo(
+    () => allBills.reduce((sum, b) => sum + getOwnPendingPaise(b), 0),
+    [allBills]
+  );
 
   const validPriceInput = /^\d+(?:\.\d{1,2})?$/.test(priceInput.trim());
   const enteredPaise = validPriceInput ? Math.round(Number(priceInput) * 100) : null;
   let priceError = '';
-  let checkout = calculateSessionCheckout(originalPricePaise, alreadyPaidPaise, {});
+  let checkout = calculateSessionCheckout(selectedGrossPaise, 0, {});
 
   if (priceMode !== 'standard') {
     if (enteredPaise === null) {
@@ -63,8 +143,8 @@ export function SettlePendingPaymentModal({
     } else {
       try {
         checkout = calculateSessionCheckout(
-          originalPricePaise,
-          alreadyPaidPaise,
+          selectedGrossPaise,
+          0,
           priceMode === 'discount' ? { discountPaise: enteredPaise } : { finalPricePaise: enteredPaise }
         );
       } catch (error) {
@@ -73,8 +153,8 @@ export function SettlePendingPaymentModal({
     }
   }
 
-  const totalCollectPaise = checkout.duePaise + priorTabsPaise;
-  const totalCollectRupees = totalCollectPaise / 100;
+  const totalCollectPaise = checkout.duePaise;
+  const totalCollectRupees = Math.round(totalCollectPaise) / 100;
 
   const cashTenderedNum = parseFloat(cashTendered) || 0;
   const splitCashNum = parseFloat(splitCash) || 0;
@@ -89,13 +169,54 @@ export function SettlePendingPaymentModal({
   const cashPortion = settleMethod === 'SPLIT' ? splitCashNum : totalCollectRupees;
   const changeDue = Math.max(0, cashTenderedNum - cashPortion);
 
+  const syncSplitDefaults = (targetRupees: number) => {
+    if (targetRupees <= 0) {
+      setSplitCash('0');
+      setSplitUpi('0');
+      return;
+    }
+    const half = Math.floor(targetRupees / 2);
+    setSplitCash(half.toString());
+    setSplitUpi(String(Math.round((targetRupees - half) * 100) / 100));
+  };
+
+  const toggleBill = (id: string) => {
+    const nextIds = selectedIds.includes(id)
+      ? selectedIds.filter((x) => x !== id)
+      : [...selectedIds, id];
+    setSelectedIds(nextIds);
+    if (settleMethod === 'SPLIT') {
+      const nextBills = allBills.filter((b) => nextIds.includes(b.id));
+      syncSplitDefaults(computeDueRupees(nextBills, priceMode, priceInput));
+    }
+  };
+
+  const handleSelectAll = () => {
+    const allIds = allBills.map((b) => b.id);
+    setSelectedIds(allIds);
+    if (settleMethod === 'SPLIT') {
+      syncSplitDefaults(computeDueRupees(allBills, priceMode, priceInput));
+    }
+  };
+
+  const handlePriceModeChange = (mode: 'standard' | 'discount' | 'offered') => {
+    setPriceMode(mode);
+    setPriceInput('');
+    if (settleMethod === 'SPLIT') {
+      syncSplitDefaults(computeDueRupees(selectedBills, mode, ''));
+    }
+  };
+
+  const handlePriceInputChange = (val: string) => {
+    setPriceInput(val);
+    if (settleMethod === 'SPLIT') {
+      syncSplitDefaults(computeDueRupees(selectedBills, priceMode, val));
+    }
+  };
+
   const handleSelectSplit = () => {
     setSettleMethod('SPLIT');
-    if (!splitCash && !splitUpi && totalCollectRupees > 0) {
-      const half = Math.floor(totalCollectRupees / 2);
-      setSplitCash(half.toString());
-      setSplitUpi((totalCollectRupees - half).toString());
-    }
+    syncSplitDefaults(totalCollectRupees);
   };
 
   const handleSplitCashChange = (val: string) => {
@@ -114,21 +235,10 @@ export function SettlePendingPaymentModal({
     }
   };
 
-  useEffect(() => {
-    if (isOpen && booking) {
-      setCashTendered('');
-      setSettleMethod('CASH');
-      setSplitCash('');
-      setSplitUpi('');
-      setShowQrPopup(false);
-      setPriceMode('standard');
-      setPriceInput('');
-    }
-  }, [isOpen, booking?.id]);
-
-  if (!isOpen || !booking) return null;
-
   const handleConfirmSettle = async () => {
+    if (selectedBills.length === 0) {
+      return toast.error('Select at least one pending session to settle.');
+    }
     if (priceError) return toast.error(priceError);
     if (settleMethod === 'SPLIT' && !isSplitValid) {
       return toast.error('Split amounts must match the total bill amount.');
@@ -136,18 +246,19 @@ export function SettlePendingPaymentModal({
 
     setSubmitting(true);
     try {
-      const additionalBookingIds = priorTabs.map((t: any) => t.bookingId).filter(Boolean);
       const res = await fetch('/api/staff/payments/settle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          bookingId: booking.id,
+          bookingIds: selectedBills.map((b) => b.id),
           settlePaymentMethod: settleMethod,
           splitCashPaise: settleMethod === 'SPLIT' ? Math.round(splitCashNum * 100) : undefined,
           splitUpiPaise: settleMethod === 'SPLIT' ? Math.round(splitUpiNum * 100) : undefined,
-          settleAdditionalBookingIds: additionalBookingIds.length > 0 ? additionalBookingIds : undefined,
-          ...(priceMode === 'discount' ? { discountPaise: enteredPaise } :
-            priceMode === 'offered' ? { finalPricePaise: enteredPaise } : {}),
+          ...(priceMode === 'discount'
+            ? { discountPaise: enteredPaise }
+            : priceMode === 'offered'
+            ? { finalPricePaise: enteredPaise }
+            : {}),
         }),
       });
 
@@ -155,7 +266,7 @@ export function SettlePendingPaymentModal({
       if (json.success) {
         toast.success(
           json.data?.message ||
-            `Payment of ₹${totalCollectRupees} settled successfully for ${booking.customerName || booking.bookingRef}.`
+            `Payment of ₹${totalCollectRupees} settled successfully for ${displayName}.`
         );
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event('ds-booking-updated'));
@@ -172,44 +283,127 @@ export function SettlePendingPaymentModal({
     }
   };
 
+  const unselectedCount = allBills.length - selectedBills.length;
+
   return (
-    <Modal
-      isOpen={isOpen}
-      onClose={onClose}
-      title="Complete Pending Payment"
-      size="md"
-    >
+    <>
       <div className="space-y-4">
-        {/* Customer & Station Dossier Banner */}
-        <div className="p-3.5 rounded-xl bg-ds-dark/90 border border-ds-border space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <span className="text-[10px] uppercase font-mono text-ds-text-dim block">Station</span>
-              <h3 className="text-base font-heading font-black text-white truncate">
-                {booking.stationName}
-              </h3>
-            </div>
-            <span className="font-mono text-xs font-bold text-ds-ice bg-ds-surface px-2.5 py-1 rounded-lg border border-ds-border shrink-0 select-all">
-              {booking.bookingRef}
+        {/* Customer Summary Header */}
+        <div className="p-3.5 rounded-xl bg-ds-dark/90 border border-ds-border flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <span className="text-[10px] uppercase font-mono text-ds-text-dim block">Customer</span>
+            <h3 className="text-base font-heading font-black text-white truncate">{displayName}</h3>
+            <p className="text-[11px] font-mono text-ds-text-dim truncate">{displayPhone}</p>
+            {syndicatePass && (
+              <p className="text-[10px] font-mono text-purple-300 mt-1 flex items-center gap-1">
+                <Crown className="w-3 h-3 text-purple-400" />
+                <span>
+                  {syndicatePass.planName} ({syndicatePass.remainingHours}h left)
+                </span>
+              </p>
+            )}
+          </div>
+          <div className="text-right shrink-0">
+            <span className="text-[10px] uppercase font-mono text-ds-text-dim block">
+              Total Unpaid ({allBills.length} {allBills.length === 1 ? 'bill' : 'bills'})
+            </span>
+            <span className="text-xl font-mono font-black text-amber-300">
+              ₹{formatPaiseAsRupees(totalAllPaise)}
             </span>
           </div>
+        </div>
 
-          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-ds-border/50 text-xs">
-            <div>
-              <span className="text-[10px] font-mono text-ds-text-dim uppercase block">Gamer / Customer</span>
-              <p className="font-heading font-bold text-ds-text truncate">{booking.customerName}</p>
-              <p className="text-[11px] font-mono text-ds-text-dim truncate">{booking.customerPhone || 'Walk-in'}</p>
-            </div>
-            <div className="text-right">
-              <span className="text-[10px] font-mono text-ds-text-dim uppercase block">Played Time</span>
-              <p className="font-mono text-xs text-ds-text font-semibold">
-                {booking.startTime ? new Date(booking.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'} –{' '}
-                {booking.endTime ? new Date(booking.endTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
-              </p>
-              <p className="text-[10px] font-mono text-ds-text-dim">
-                {booking.durationMinutes ? `${booking.durationMinutes} mins` : ''}
-              </p>
-            </div>
+        {/* Itemized Pending Session History with Checkboxes */}
+        <div className="rounded-xl bg-ds-dark/70 border border-ds-border p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-heading font-bold uppercase tracking-wider text-ds-ice">
+              Pending Sessions ({selectedBills.length} of {allBills.length} selected)
+            </span>
+            {allBills.length > 1 && selectedBills.length < allBills.length && (
+              <button
+                type="button"
+                onClick={handleSelectAll}
+                className="text-[11px] font-mono font-bold text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+              >
+                Select All (₹{formatPaiseAsRupees(totalAllPaise)})
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+            {allBills.map((item) => {
+              const checked = selectedIds.includes(item.id);
+              const itemPaise = getOwnPendingPaise(item);
+              const isPool =
+                item.stationType === 'POOL_TABLE' ||
+                item.stationName?.toUpperCase().includes('SNOOKER') ||
+                item.stationName?.toUpperCase().includes('POOL');
+
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => toggleBill(item.id)}
+                  className={`p-2.5 rounded-xl border transition-all flex items-center gap-2.5 cursor-pointer ${
+                    checked
+                      ? 'bg-amber-500/10 border-amber-500/50 text-white'
+                      : 'bg-ds-surface/40 border-ds-border/60 text-ds-text-dim opacity-70 hover:opacity-100'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-label={`Select ${item.bookingRef || item.stationName}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleBill(item.id);
+                    }}
+                    className="shrink-0 text-amber-400 hover:text-amber-300"
+                  >
+                    {checked ? (
+                      <CheckSquare className="w-4 h-4" />
+                    ) : (
+                      <Square className="w-4 h-4 text-ds-text-dim" />
+                    )}
+                  </button>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-heading font-bold text-white">
+                        {isPool ? '🎱' : '🎮'} {item.stationName || 'Station'}
+                      </span>
+                      {item.bookingRef && (
+                        <span className="text-[10px] font-mono text-ds-ice bg-ds-dark/80 px-1.5 py-0.5 rounded border border-ds-border/60">
+                          {item.bookingRef}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] font-mono text-ds-text-muted mt-0.5 flex-wrap">
+                      <span>{formatPendingSessionDate(item)}</span>
+                      {item.durationMinutes ? <span>• {item.durationMinutes}m</span> : null}
+                      {item.gameTitle && !isPool && <span className="truncate">• {item.gameTitle}</span>}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-sm font-black text-amber-300">
+                      ₹{formatPaiseAsRupees(itemPaise)}
+                    </span>
+                    {onViewBookingDetails && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onViewBookingDetails(item);
+                        }}
+                        title="View Full Session Details"
+                        className="p-1.5 rounded-lg border border-ds-border/70 text-ds-text-dim hover:text-ds-ice hover:border-ds-accent transition-colors"
+                      >
+                        <Info className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -222,10 +416,7 @@ export function SettlePendingPaymentModal({
                 <button
                   key={mode}
                   type="button"
-                  onClick={() => {
-                    setPriceMode(mode);
-                    setPriceInput('');
-                  }}
+                  onClick={() => handlePriceModeChange(mode)}
                   className={`px-2.5 py-1 rounded text-xs font-heading font-bold uppercase transition-all ${
                     priceMode === mode
                       ? 'bg-ds-accent text-white shadow-sm'
@@ -243,9 +434,9 @@ export function SettlePendingPaymentModal({
               <div className="flex items-center gap-2">
                 <input
                   type="text"
-                  placeholder={priceMode === 'discount' ? 'Discount (₹)' : 'Offered price (₹)'}
+                  placeholder={priceMode === 'discount' ? 'Discount on selected (₹)' : 'Offered total price (₹)'}
                   value={priceInput}
-                  onChange={(e) => setPriceInput(e.target.value)}
+                  onChange={(e) => handlePriceInputChange(e.target.value)}
                   className="w-full bg-ds-dark border border-ds-border rounded-lg px-3 py-1.5 text-xs text-ds-text font-mono focus:border-ds-accent focus:outline-none"
                 />
               </div>
@@ -256,47 +447,17 @@ export function SettlePendingPaymentModal({
 
         {/* Desk Payment Collection Card */}
         <div className="p-4 rounded-xl bg-gradient-to-r from-amber-500/15 via-yellow-500/10 to-transparent border-2 border-amber-500/40 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-amber-300 font-heading font-black text-xs uppercase tracking-wider">
               <Clock className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>Collect Pending Payment</span>
+              <span>Collect Selected ({selectedBills.length})</span>
             </div>
             <span className="px-2.5 py-0.5 rounded-full font-mono text-xs font-black bg-amber-500 text-black shadow-sm">
               Total Due: ₹{totalCollectRupees}
             </span>
           </div>
 
-          {priorTabs.length > 0 && (
-            <div className="p-3 rounded-xl bg-cyan-950/40 border border-cyan-500/30 space-y-2 text-cyan-200">
-              <div className="flex items-center justify-between text-xs font-heading font-black text-cyan-300 pb-1 border-b border-cyan-500/20">
-                <span className="flex items-center gap-1.5">
-                  <Layers className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Itemized Multi-Game Open Tab</span>
-                </span>
-                <Badge variant="accent" size="sm" className="font-mono text-[10px]">
-                  {priorTabs.length + 1} Games Combined
-                </Badge>
-              </div>
-              <div className="space-y-1 text-xs">
-                {priorTabs.map((pt: any, idx: number) => (
-                  <div key={idx} className="flex items-center justify-between py-0.5 text-[11px] text-cyan-100">
-                    <span>{pt.stationType === 'POOL_TABLE' ? '🎱' : '🎮'} {pt.stationName} (Transferred Tab)</span>
-                    <span className="font-mono font-bold text-white">₹{(pt.amountPaise / 100).toFixed(2)}</span>
-                  </div>
-                ))}
-                <div className="flex items-center justify-between py-0.5 text-[11px] text-emerald-300">
-                  <span>{booking.stationType === 'POOL_TABLE' ? '🎱' : '🎮'} {booking.stationName} (Current Session)</span>
-                  <span className="font-mono font-bold text-white">₹{(checkout.duePaise / 100).toFixed(2)}</span>
-                </div>
-              </div>
-              <div className="pt-1.5 border-t border-cyan-500/30 flex items-center justify-between font-heading font-black text-amber-300 text-sm">
-                <span>Combined Bill:</span>
-                <span className="font-mono text-base text-white">₹{totalCollectRupees}</span>
-              </div>
-            </div>
-          )}
-
-          {/* Settle Method Selector (Cash, UPI, Split only — NO Pending option) */}
+          {/* Settle Method Selector */}
           <div className="pt-2 border-t border-amber-500/30 space-y-2">
             <span className="text-[11px] font-heading font-bold uppercase tracking-wider text-amber-200 block">
               How is customer paying at desk?
@@ -476,7 +637,9 @@ export function SettlePendingPaymentModal({
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span>
-                Payment of <strong className="text-white">₹{totalCollectRupees}</strong> will be marked as <strong className="text-emerald-400">COMPLETED</strong>.
+                <strong className="text-white">₹{totalCollectRupees}</strong> across{' '}
+                <strong className="text-white">{selectedBills.length}</strong>{' '}
+                {selectedBills.length === 1 ? 'session' : 'sessions'} will be marked <strong className="text-emerald-400">COMPLETED</strong>.
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -485,10 +648,20 @@ export function SettlePendingPaymentModal({
                 Payment method stored in Admin Panel as <strong className="text-cyan-300 font-mono font-bold">{settleMethod}</strong>.
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span>Booking will be cleared from the Pending section.</span>
-            </div>
+            {unselectedCount > 0 ? (
+              <div className="flex items-center gap-2">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  Remaining <strong className="text-amber-300">{unselectedCount}</strong> unchecked{' '}
+                  {unselectedCount === 1 ? 'session' : 'sessions'} will stay in Pending.
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>All selected bills will be cleared from the Pending section.</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -510,16 +683,23 @@ export function SettlePendingPaymentModal({
             size="sm"
             type="button"
             onClick={handleConfirmSettle}
-            disabled={submitting || Boolean(priceError) || (settleMethod === 'SPLIT' && !isSplitValid)}
-            className="text-xs sm:text-sm font-bold flex items-center gap-1.5 py-1.5 sm:py-2 px-3.5 sm:px-4 bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-500/20"
+            disabled={
+              submitting ||
+              selectedBills.length === 0 ||
+              Boolean(priceError) ||
+              (settleMethod === 'SPLIT' && !isSplitValid)
+            }
+            className="text-xs sm:text-sm font-bold flex items-center gap-1.5 py-1.5 sm:py-2 px-3.5 sm:px-4 bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-500/20 disabled:opacity-50"
           >
             <CreditCard className="w-3.5 h-3.5" />
             <span>
               {submitting
                 ? 'Processing...'
+                : selectedBills.length === 0
+                ? 'Select at least 1 bill'
                 : settleMethod === 'SPLIT'
-                ? `Collect ₹${splitCashNum} Cash + ₹${splitUpiNum} UPI & Complete`
-                : `Collect ₹${totalCollectRupees} & Complete Payment`}
+                ? `Collect ₹${splitCashNum} Cash + ₹${splitUpiNum} UPI & Settle`
+                : `Collect ₹${totalCollectRupees} & Complete (${selectedBills.length})`}
             </span>
           </Button>
         </div>
@@ -529,13 +709,66 @@ export function SettlePendingPaymentModal({
         isOpen={showQrPopup}
         onClose={() => setShowQrPopup(false)}
         amountRupees={settleMethod === 'SPLIT' ? splitUpiNum : totalCollectRupees}
-        customerName={booking.customerName}
-        stationName={booking.stationName}
-        bookingRef={booking.bookingRef}
+        customerName={displayName}
+        stationName={
+          selectedBills.length > 1
+            ? `${selectedBills.length} Pending Sessions`
+            : selectedBills[0]?.stationName || 'Station'
+        }
+        bookingRef={
+          selectedBills.length > 1
+            ? `${selectedBills.length} Bills`
+            : selectedBills[0]?.bookingRef || ''
+        }
         onPaymentVerified={() => {
           setShowQrPopup(false);
-          toast.success(`Exit payment verified for ${booking.customerName}`);
+          toast.success(`Exit payment verified for ${displayName}`);
         }}
+      />
+    </>
+  );
+}
+
+export function SettlePendingPaymentModal({
+  isOpen,
+  onClose,
+  booking,
+  customerGroup,
+  onViewBookingDetails,
+  onSuccess,
+}: SettlePendingPaymentModalProps) {
+  const allBills = useMemo<PendingPaymentBookingLike[]>(() => {
+    if (customerGroup?.bookings && customerGroup.bookings.length > 0) {
+      return customerGroup.bookings;
+    }
+    if (booking) {
+      return [booking];
+    }
+    return [];
+  }, [customerGroup, booking]);
+
+  if (!isOpen || allBills.length === 0) return null;
+
+  const displayName = customerGroup?.customerName || booking?.customerName || 'Gamer';
+  const displayPhone = customerGroup?.customerPhone || booking?.customerPhone || 'Walk-in Guest';
+  const instanceKey = `${customerGroup?.groupKey || booking?.id || ''}-${allBills.map((b) => b.id).join(',')}`;
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title={allBills.length > 1 ? `Pending History — ${displayName}` : 'Complete Pending Payment'}
+      size="md"
+    >
+      <SettlePendingPaymentContent
+        key={instanceKey}
+        onClose={onClose}
+        allBills={allBills}
+        displayName={displayName}
+        displayPhone={displayPhone}
+        syndicatePass={customerGroup?.syndicatePass}
+        onViewBookingDetails={onViewBookingDetails}
+        onSuccess={onSuccess}
       />
     </Modal>
   );
