@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  allocatePartialSettlement,
   allocateSplitPayments,
   distributeDiscountPaise,
   formatPaiseAsRupees,
   getOwnPendingPaise,
   groupPendingBookings,
+  isMatchingCustomerTab,
   normalizePendingPhone,
   type PendingPaymentBookingLike,
 } from '../src/lib/pendingPayments';
@@ -158,4 +160,61 @@ test('allocateSplitPayments divides Cash + UPI across multi-bill totals with zer
   alloc.forEach((a, idx) => assert.equal(a.cashPaise + a.upiPaise, dues[idx]));
 
   assert.throws(() => allocateSplitPayments(dues, 10000, 10000), /must exactly equal/i);
+});
+
+test('isMatchingCustomerTab matches same phone/user and isolates anonymous Walk-in Guests', () => {
+  assert.equal(
+    isMatchingCustomerTab(
+      { userId: 'u1', email: 'a@test.in', phone: '+91 9876543210', name: 'Akash' },
+      { userId: 'u2', email: 'b@test.in', phone: '9876543210', name: 'Akash Kumar' }
+    ),
+    true
+  );
+
+  // Two different phone numbers with identical name must NEVER merge
+  assert.equal(
+    isMatchingCustomerTab(
+      { userId: 'u1', email: 'a@test.in', phone: '9876543210', name: 'Akash' },
+      { userId: 'u2', email: 'b@test.in', phone: '9111111111', name: 'Akash' }
+    ),
+    false
+  );
+
+  // Shared guest@darksyndicate.in UUID with Walk-in Gamer must NEVER merge
+  assert.equal(
+    isMatchingCustomerTab(
+      { userId: 'shared-guest-uuid', email: 'guest@darksyndicate.in', phone: null, name: 'Walk-in Gamer' },
+      { userId: 'shared-guest-uuid', email: 'guest@darksyndicate.in', phone: null, name: 'Walk-in Gamer' }
+    ),
+    false
+  );
+  assert.equal(
+    isMatchingCustomerTab(
+      { userId: 'shared-guest-uuid', email: 'guest@darksyndicate.in', phone: null, name: 'Ravi' },
+      { userId: 'shared-guest-uuid', email: 'guest@darksyndicate.in', phone: null, name: 'Suresh' }
+    ),
+    false
+  );
+});
+
+test('allocatePartialSettlement handles 250 + 100 = 350 with 200 paid now and 150 pending later (FIFO)', () => {
+  const alloc = allocatePartialSettlement([25000, 10000], 20000, 'CASH');
+  assert.deepEqual(alloc, [
+    { duePaise: 25000, paidNowPaise: 20000, remainingPendingPaise: 5000, cashPaise: 20000, upiPaise: 0 },
+    { duePaise: 10000, paidNowPaise: 0, remainingPendingPaise: 10000, cashPaise: 0, upiPaise: 0 },
+  ]);
+  const totalPaid = alloc.reduce((s, a) => s + a.paidNowPaise, 0);
+  const totalPending = alloc.reduce((s, a) => s + a.remainingPendingPaise, 0);
+  assert.equal(totalPaid, 20000);
+  assert.equal(totalPending, 15000);
+});
+
+test('allocatePartialSettlement distributes split Cash + UPI across FIFO partial pay', () => {
+  const alloc = allocatePartialSettlement([25000, 10000], 30000, 'SPLIT', 18000, 12000);
+  assert.deepEqual(alloc, [
+    { duePaise: 25000, paidNowPaise: 25000, remainingPendingPaise: 0, cashPaise: 18000, upiPaise: 7000 },
+    { duePaise: 10000, paidNowPaise: 5000, remainingPendingPaise: 5000, cashPaise: 0, upiPaise: 5000 },
+  ]);
+  assert.throws(() => allocatePartialSettlement([25000, 10000], 40000, 'CASH'), /between ₹0 and total due/i);
+  assert.throws(() => allocatePartialSettlement([25000, 10000], 20000, 'SPLIT', 10000, 5000), /exactly equal/i);
 });

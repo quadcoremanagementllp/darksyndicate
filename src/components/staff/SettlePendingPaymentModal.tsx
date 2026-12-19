@@ -115,6 +115,8 @@ function SettlePendingPaymentContent({
   const [showQrPopup, setShowQrPopup] = useState(false);
   const [priceMode, setPriceMode] = useState<'standard' | 'discount' | 'offered'>('standard');
   const [priceInput, setPriceInput] = useState('');
+  const [payNowMode, setPayNowMode] = useState<'full' | 'partial'>('full');
+  const [payNowInput, setPayNowInput] = useState('');
   const toast = useToast();
 
   const selectedBills = useMemo(
@@ -156,17 +158,37 @@ function SettlePendingPaymentContent({
   const totalCollectPaise = checkout.duePaise;
   const totalCollectRupees = Math.round(totalCollectPaise) / 100;
 
+  const validPayNowInput = /^\d+(?:\.\d{1,2})?$/.test(payNowInput.trim());
+  const enteredPayNowPaise = validPayNowInput ? Math.round(Number(payNowInput) * 100) : null;
+  let payNowError = '';
+  if (payNowMode === 'partial' && totalCollectPaise > 0) {
+    if (enteredPayNowPaise === null) {
+      payNowError = 'Enter the amount customer is paying now (₹).';
+    } else if (enteredPayNowPaise <= 0) {
+      payNowError = 'Amount paying now must be greater than ₹0.';
+    } else if (enteredPayNowPaise >= totalCollectPaise) {
+      payNowError = `Use Pay Full for the full ₹${formatPaiseAsRupees(totalCollectPaise)} amount.`;
+    }
+  }
+
+  const effectivePayNowPaise =
+    payNowMode === 'partial' && !payNowError && enteredPayNowPaise !== null
+      ? enteredPayNowPaise
+      : totalCollectPaise;
+  const effectivePayNowRupees = Math.round(effectivePayNowPaise) / 100;
+  const remainingPendingAfterPayPaise = Math.max(0, totalCollectPaise - effectivePayNowPaise);
+
   const cashTenderedNum = parseFloat(cashTendered) || 0;
   const splitCashNum = parseFloat(splitCash) || 0;
   const splitUpiNum = parseFloat(splitUpi) || 0;
   const splitTotal = Math.round((splitCashNum + splitUpiNum) * 100) / 100;
-  const splitDifference = Math.round((totalCollectRupees - splitTotal) * 100) / 100;
+  const splitDifference = Math.round((effectivePayNowRupees - splitTotal) * 100) / 100;
   const isSplitValid =
     settleMethod === 'SPLIT'
       ? Math.abs(splitDifference) < 0.01 && splitCashNum > 0 && splitUpiNum > 0
       : true;
 
-  const cashPortion = settleMethod === 'SPLIT' ? splitCashNum : totalCollectRupees;
+  const cashPortion = settleMethod === 'SPLIT' ? splitCashNum : effectivePayNowRupees;
   const changeDue = Math.max(0, cashTenderedNum - cashPortion);
 
   const syncSplitDefaults = (targetRupees: number) => {
@@ -180,6 +202,20 @@ function SettlePendingPaymentContent({
     setSplitUpi(String(Math.round((targetRupees - half) * 100) / 100));
   };
 
+  const resolveNextPayRupees = (
+    bills: PendingPaymentBookingLike[],
+    nextPriceMode: 'standard' | 'discount' | 'offered',
+    nextPriceInput: string,
+    nextPayMode: 'full' | 'partial',
+    nextPayInput: string
+  ): number => {
+    const dueRupees = computeDueRupees(bills, nextPriceMode, nextPriceInput);
+    if (nextPayMode === 'full') return dueRupees;
+    const valid = /^\d+(?:\.\d{1,2})?$/.test(nextPayInput.trim());
+    const entered = valid ? Number(nextPayInput) : 0;
+    return entered > 0 && entered < dueRupees ? entered : 0;
+  };
+
   const toggleBill = (id: string) => {
     const nextIds = selectedIds.includes(id)
       ? selectedIds.filter((x) => x !== id)
@@ -187,7 +223,7 @@ function SettlePendingPaymentContent({
     setSelectedIds(nextIds);
     if (settleMethod === 'SPLIT') {
       const nextBills = allBills.filter((b) => nextIds.includes(b.id));
-      syncSplitDefaults(computeDueRupees(nextBills, priceMode, priceInput));
+      syncSplitDefaults(resolveNextPayRupees(nextBills, priceMode, priceInput, payNowMode, payNowInput));
     }
   };
 
@@ -195,7 +231,7 @@ function SettlePendingPaymentContent({
     const allIds = allBills.map((b) => b.id);
     setSelectedIds(allIds);
     if (settleMethod === 'SPLIT') {
-      syncSplitDefaults(computeDueRupees(allBills, priceMode, priceInput));
+      syncSplitDefaults(resolveNextPayRupees(allBills, priceMode, priceInput, payNowMode, payNowInput));
     }
   };
 
@@ -203,35 +239,54 @@ function SettlePendingPaymentContent({
     setPriceMode(mode);
     setPriceInput('');
     if (settleMethod === 'SPLIT') {
-      syncSplitDefaults(computeDueRupees(selectedBills, mode, ''));
+      syncSplitDefaults(resolveNextPayRupees(selectedBills, mode, '', payNowMode, payNowInput));
     }
   };
 
   const handlePriceInputChange = (val: string) => {
     setPriceInput(val);
     if (settleMethod === 'SPLIT') {
-      syncSplitDefaults(computeDueRupees(selectedBills, priceMode, val));
+      syncSplitDefaults(resolveNextPayRupees(selectedBills, priceMode, val, payNowMode, payNowInput));
+    }
+  };
+
+  const handlePayNowModeChange = (mode: 'full' | 'partial') => {
+    setPayNowMode(mode);
+    if (mode === 'full') {
+      setPayNowInput('');
+      if (settleMethod === 'SPLIT') {
+        syncSplitDefaults(totalCollectRupees);
+      }
+    } else if (settleMethod === 'SPLIT') {
+      syncSplitDefaults(0);
+    }
+  };
+
+  const handlePayNowInputChange = (val: string) => {
+    setPayNowInput(val);
+    if (settleMethod === 'SPLIT') {
+      syncSplitDefaults(resolveNextPayRupees(selectedBills, priceMode, priceInput, 'partial', val));
     }
   };
 
   const handleSelectSplit = () => {
     setSettleMethod('SPLIT');
-    syncSplitDefaults(totalCollectRupees);
+    syncSplitDefaults(effectivePayNowRupees);
   };
 
   const handleSplitCashChange = (val: string) => {
     setSplitCash(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0 && num <= totalCollectRupees) {
-      setSplitUpi(String(Math.round((totalCollectRupees - num) * 100) / 100));
+    if (!isNaN(num) && num >= 0 && num <= effectivePayNowRupees) {
+      setSplitUpi(String(Math.round((effectivePayNowRupees - num) * 100) / 100));
     }
   };
 
   const handleSplitUpiChange = (val: string) => {
     setSplitUpi(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0 && num <= totalCollectRupees) {
-      setSplitCash(String(Math.round((totalCollectRupees - num) * 100) / 100));
+    if (!isNaN(num) && num >= 0 && num <= effectivePayNowRupees) {
+      setSplitCash(String(Math.round((effectivePayNowRupees - num) * 100) / 100));
     }
   };
 
@@ -240,8 +295,9 @@ function SettlePendingPaymentContent({
       return toast.error('Select at least one pending session to settle.');
     }
     if (priceError) return toast.error(priceError);
+    if (payNowError) return toast.error(payNowError);
     if (settleMethod === 'SPLIT' && !isSplitValid) {
-      return toast.error('Split amounts must match the total bill amount.');
+      return toast.error('Split amounts must match the amount paying now.');
     }
 
     setSubmitting(true);
@@ -252,6 +308,7 @@ function SettlePendingPaymentContent({
         body: JSON.stringify({
           bookingIds: selectedBills.map((b) => b.id),
           settlePaymentMethod: settleMethod,
+          payNowPaise: payNowMode === 'partial' && totalCollectPaise > 0 ? effectivePayNowPaise : undefined,
           splitCashPaise: settleMethod === 'SPLIT' ? Math.round(splitCashNum * 100) : undefined,
           splitUpiPaise: settleMethod === 'SPLIT' ? Math.round(splitUpiNum * 100) : undefined,
           ...(priceMode === 'discount'
@@ -266,7 +323,7 @@ function SettlePendingPaymentContent({
       if (json.success) {
         toast.success(
           json.data?.message ||
-            `Payment of ₹${totalCollectRupees} settled successfully for ${displayName}.`
+            `Payment of ₹${effectivePayNowRupees} settled successfully for ${displayName}.`
         );
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event('ds-booking-updated'));
@@ -479,7 +536,7 @@ function SettlePendingPaymentContent({
                 type="button"
                 onClick={() => {
                   setSettleMethod('UPI');
-                  if (totalCollectRupees > 0) {
+                  if (effectivePayNowRupees > 0) {
                     setShowQrPopup(true);
                   }
                 }}
@@ -506,13 +563,79 @@ function SettlePendingPaymentContent({
               </button>
             </div>
 
+            {/* Full vs Part Pay Toggle */}
+            {totalCollectPaise > 0 && (
+              <div className="p-3 rounded-xl bg-black/45 border border-amber-500/25 space-y-2.5 mt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-ds-text-dim">
+                    Collection Amount:
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handlePayNowModeChange('full')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-heading font-bold border transition-all ${
+                        payNowMode === 'full'
+                          ? 'bg-emerald-500/25 border-emerald-400 text-white'
+                          : 'bg-ds-surface/60 border-ds-border text-ds-text-muted hover:text-white'
+                      }`}
+                    >
+                      Pay Full (₹{formatPaiseAsRupees(totalCollectPaise)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePayNowModeChange('partial')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-heading font-bold border transition-all ${
+                        payNowMode === 'partial'
+                          ? 'bg-cyan-500/25 border-cyan-400 text-white'
+                          : 'bg-ds-surface/60 border-ds-border text-ds-text-muted hover:text-white'
+                      }`}
+                    >
+                      Part Pay (Balance Later)
+                    </button>
+                  </div>
+                </div>
+
+                {payNowMode === 'partial' && (
+                  <div className="space-y-2 pt-1.5 border-t border-white/10">
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="text-[11px] font-mono text-cyan-300 font-semibold shrink-0">
+                        Paying Now (₹):
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        step="0.01"
+                        placeholder="e.g. 200"
+                        value={payNowInput}
+                        onChange={(e) => handlePayNowInputChange(e.target.value)}
+                        className="w-36 bg-ds-dark border border-cyan-400/50 rounded-lg px-2.5 py-1.5 text-sm text-white font-mono text-right focus:border-cyan-300 focus:outline-none"
+                      />
+                    </div>
+                    {payNowError ? (
+                      <p className="text-[11px] text-rose-400 font-mono">{payNowError}</p>
+                    ) : (
+                      <div className="flex items-center justify-between text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30">
+                        <span className="text-emerald-300 font-bold">
+                          Collect Now: ₹{formatPaiseAsRupees(effectivePayNowPaise)}
+                        </span>
+                        <span className="text-amber-300 font-bold">
+                          Remaining Pending: ₹{formatPaiseAsRupees(remainingPendingAfterPayPaise)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Split Payment Distribution Inputs */}
             {settleMethod === 'SPLIT' && (
               <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3 animate-in fade-in duration-200 mt-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-amber-300 font-heading font-bold uppercase tracking-wider flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Split Distribution</span>
+                    <span>Split Distribution (₹{effectivePayNowRupees})</span>
                   </span>
                   <span className={`text-[11px] font-mono font-bold ${isSplitValid ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {isSplitValid
@@ -532,7 +655,7 @@ function SettlePendingPaymentContent({
                     <input
                       type="number"
                       min="0"
-                      max={totalCollectRupees}
+                      max={effectivePayNowRupees}
                       placeholder="0"
                       value={splitCash}
                       onChange={(e) => handleSplitCashChange(e.target.value)}
@@ -559,7 +682,7 @@ function SettlePendingPaymentContent({
                     <input
                       type="number"
                       min="0"
-                      max={totalCollectRupees}
+                      max={effectivePayNowRupees}
                       placeholder="0"
                       value={splitUpi}
                       onChange={(e) => handleSplitUpiChange(e.target.value)}
@@ -575,7 +698,7 @@ function SettlePendingPaymentContent({
               <div className="p-2.5 rounded-xl bg-black/50 border border-white/10 space-y-2 mt-2">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-ds-text-dim uppercase font-mono">Cash Change Helper:</span>
-                  {cashTenderedNum >= totalCollectRupees && cashTenderedNum > 0 && (
+                  {cashTenderedNum >= effectivePayNowRupees && cashTenderedNum > 0 && (
                     <Badge variant="success" size="sm" className="font-mono text-[10px] animate-in zoom-in-75">
                       Change to return: ₹{changeDue}
                     </Badge>
@@ -592,7 +715,7 @@ function SettlePendingPaymentContent({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setCashTendered(totalCollectRupees.toString())}
+                      onClick={() => setCashTendered(effectivePayNowRupees.toString())}
                       className="px-2 py-1 text-[10px] font-mono font-bold rounded bg-ds-surface border border-ds-border hover:border-emerald-500 text-emerald-400"
                     >
                       Exact
@@ -613,7 +736,7 @@ function SettlePendingPaymentContent({
               <div className="p-2.5 rounded-xl bg-cyan-950/30 border border-cyan-500/30 text-xs text-ds-text-dim flex items-center justify-between gap-2 mt-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
-                  <span className="truncate">Scan counter UPI QR to collect ₹{totalCollectRupees}.</span>
+                  <span className="truncate">Scan counter UPI QR to collect ₹{effectivePayNowRupees}.</span>
                 </div>
                 <button
                   type="button"
@@ -637,9 +760,18 @@ function SettlePendingPaymentContent({
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span>
-                <strong className="text-white">₹{totalCollectRupees}</strong> across{' '}
-                <strong className="text-white">{selectedBills.length}</strong>{' '}
-                {selectedBills.length === 1 ? 'session' : 'sessions'} will be marked <strong className="text-emerald-400">COMPLETED</strong>.
+                {payNowMode === 'partial' && remainingPendingAfterPayPaise > 0 ? (
+                  <>
+                    <strong className="text-emerald-300">₹{formatPaiseAsRupees(effectivePayNowPaise)}</strong> collected now;{' '}
+                    <strong className="text-amber-300">₹{formatPaiseAsRupees(remainingPendingAfterPayPaise)}</strong> remains in Pending.
+                  </>
+                ) : (
+                  <>
+                    <strong className="text-white">₹{totalCollectRupees}</strong> across{' '}
+                    <strong className="text-white">{selectedBills.length}</strong>{' '}
+                    {selectedBills.length === 1 ? 'session' : 'sessions'} will be marked <strong className="text-emerald-400">COMPLETED</strong>.
+                  </>
+                )}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -687,6 +819,7 @@ function SettlePendingPaymentContent({
               submitting ||
               selectedBills.length === 0 ||
               Boolean(priceError) ||
+              Boolean(payNowError) ||
               (settleMethod === 'SPLIT' && !isSplitValid)
             }
             className="text-xs sm:text-sm font-bold flex items-center gap-1.5 py-1.5 sm:py-2 px-3.5 sm:px-4 bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-500/20 disabled:opacity-50"
@@ -697,6 +830,8 @@ function SettlePendingPaymentContent({
                 ? 'Processing...'
                 : selectedBills.length === 0
                 ? 'Select at least 1 bill'
+                : payNowMode === 'partial' && remainingPendingAfterPayPaise > 0
+                ? `Collect ₹${effectivePayNowRupees} & Keep ₹${formatPaiseAsRupees(remainingPendingAfterPayPaise)} Pending`
                 : settleMethod === 'SPLIT'
                 ? `Collect ₹${splitCashNum} Cash + ₹${splitUpiNum} UPI & Settle`
                 : `Collect ₹${totalCollectRupees} & Complete (${selectedBills.length})`}
@@ -708,7 +843,7 @@ function SettlePendingPaymentContent({
       <QrPaymentModal
         isOpen={showQrPopup}
         onClose={() => setShowQrPopup(false)}
-        amountRupees={settleMethod === 'SPLIT' ? splitUpiNum : totalCollectRupees}
+        amountRupees={settleMethod === 'SPLIT' ? splitUpiNum : effectivePayNowRupees}
         customerName={displayName}
         stationName={
           selectedBills.length > 1

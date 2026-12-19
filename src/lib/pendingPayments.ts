@@ -256,6 +256,111 @@ export function distributeDiscountPaise(duesPaise: number[], totalDiscountPaise:
  * Allocates combined split Cash + UPI amounts cleanly across settled bookings
  * so total Cash and total UPI match exact settled amounts with zero double-counting.
  */
+export interface CustomerIdentityLike {
+  userId?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  name?: string | null;
+}
+
+/**
+ * Safely determines whether an active session and a prior pending booking
+ * belong to the same customer without ever merging anonymous Walk-in Guests.
+ */
+export function isMatchingCustomerTab(a: CustomerIdentityLike, b: CustomerIdentityLike): boolean {
+  const phoneA = normalizePendingPhone(a.phone);
+  const phoneB = normalizePendingPhone(b.phone);
+  if (phoneA && phoneB) {
+    return phoneA === phoneB;
+  }
+
+  const emailA = (a.email || '').trim().toLowerCase();
+  const emailB = (b.email || '').trim().toLowerCase();
+  const isRealUserA = Boolean(a.userId && a.userId !== 'guest' && emailA !== 'guest@darksyndicate.in');
+  const isRealUserB = Boolean(b.userId && b.userId !== 'guest' && emailB !== 'guest@darksyndicate.in');
+
+  if (isRealUserA && isRealUserB && a.userId === b.userId) {
+    return true;
+  }
+
+  // If one side has a phone number and the other side is a different real user without matching phone, don't cross-merge by name alone
+  if (phoneA && !phoneB && isRealUserA) return false;
+  if (phoneB && !phoneA && isRealUserB) return false;
+
+  const nameA = (a.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const nameB = (b.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (nameA.length >= 2 && nameA === nameB && !GENERIC_NAMES.has(nameA)) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface PartialSettlementAllocation {
+  duePaise: number;
+  paidNowPaise: number;
+  remainingPendingPaise: number;
+  cashPaise: number;
+  upiPaise: number;
+}
+
+/**
+ * Allocates an immediate payment (full or partial) across bills in FIFO order (oldest first),
+ * leaving any unpaid remainder as PENDING on the remaining bills.
+ */
+export function allocatePartialSettlement(
+  duesPaise: number[],
+  payingNowPaise: number,
+  method: 'CASH' | 'UPI' | 'SPLIT' | 'PENDING',
+  splitCashPaise = 0,
+  splitUpiPaise = 0
+): PartialSettlementAllocation[] {
+  const totalDue = duesPaise.reduce((s, d) => s + d, 0);
+  if (
+    !Number.isSafeInteger(payingNowPaise) ||
+    payingNowPaise < 0 ||
+    payingNowPaise > totalDue
+  ) {
+    throw new Error('Paying amount must be between ₹0 and total due.');
+  }
+
+  const effectivePayNow = method === 'PENDING' ? 0 : payingNowPaise;
+  if (method === 'SPLIT' && splitCashPaise + splitUpiPaise !== effectivePayNow) {
+    throw new Error('Split Cash + UPI amounts must exactly equal the amount paying now.');
+  }
+
+  let remPay = effectivePayNow;
+  const paidPerItem = duesPaise.map((due) => {
+    const safeDue = Math.max(0, due);
+    const paidNowPaise = Math.min(safeDue, remPay);
+    remPay -= paidNowPaise;
+    return {
+      duePaise: safeDue,
+      paidNowPaise,
+      remainingPendingPaise: safeDue - paidNowPaise,
+    };
+  });
+
+  if (method === 'SPLIT') {
+    const splitAlloc = allocateSplitPayments(
+      paidPerItem.map((p) => p.paidNowPaise),
+      splitCashPaise,
+      splitUpiPaise
+    );
+    return paidPerItem.map((p, idx) => ({
+      ...p,
+      cashPaise: splitAlloc[idx].cashPaise,
+      upiPaise: splitAlloc[idx].upiPaise,
+    }));
+  }
+
+  return paidPerItem.map((p) => ({
+    ...p,
+    cashPaise: method === 'CASH' ? p.paidNowPaise : 0,
+    upiPaise: method === 'UPI' ? p.paidNowPaise : 0,
+  }));
+}
+
 export function allocateSplitPayments(
   duesAfterDiscountPaise: number[],
   splitCashPaise: number,

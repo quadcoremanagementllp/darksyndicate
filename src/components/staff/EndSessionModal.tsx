@@ -21,11 +21,14 @@ import {
   Layers,
   RefreshCw,
   Crown,
+  CheckSquare,
+  Square as SquareOutline,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/Toast';
 import { QrPaymentModal } from '@/components/staff/QrPaymentModal';
 import { calculateSessionCheckout } from '@/lib/sessionCheckout';
 import { sessionHourlyRatePaise } from '@/lib/staffSessionRules';
+import { formatPaiseAsRupees } from '@/lib/pendingPayments';
 
 export interface EndSessionTarget {
   sessionId?: string;
@@ -115,6 +118,9 @@ export function EndSessionModal({
   const [priceMode, setPriceMode] = useState<'standard' | 'discount' | 'offered'>('standard');
   const [priceInput, setPriceInput] = useState('');
   const [refundConfirmed, setRefundConfirmed] = useState(false);
+  const [selectedPriorTabIds, setSelectedPriorTabIds] = useState<string[]>([]);
+  const [payNowMode, setPayNowMode] = useState<'full' | 'partial'>('full');
+  const [payNowInput, setPayNowInput] = useState<string>('');
 
   // Syndicate Pass states
   const [activePass, setActivePass] = useState<EndSessionTarget['syndicatePass'] | null>(null);
@@ -152,6 +158,8 @@ export function EndSessionModal({
     target?.priorUnpaidPaise !== undefined
       ? target.priorUnpaidPaise
       : priorTabs.reduce((sum, t) => sum + t.amountPaise, 0);
+  const selectedPriorTabs = priorTabs.filter((t) => selectedPriorTabIds.includes(t.bookingId));
+  const selectedPriorPaise = selectedPriorTabs.reduce((sum, t) => sum + t.amountPaise, 0);
 
   // Current session unpaid base (excluding prior tabs)
   const currentSessionBasePaise = Math.max(
@@ -185,19 +193,42 @@ export function EndSessionModal({
   const currentSessionTotalPaise = checkout.duePaise;
   const currentSessionTotalRupees = currentSessionTotalPaise / 100;
 
-  const totalCollectPaise = checkout.duePaise + priorTabsPaise;
-  const totalCollectRupees = totalCollectPaise / 100;
+  const totalCollectPaise = checkout.duePaise + selectedPriorPaise;
+  const totalCollectRupees = Math.round(totalCollectPaise) / 100;
+
+  const isDeskPaymentMethod = settleMethod === 'CASH' || settleMethod === 'UPI' || settleMethod === 'SPLIT';
+  const validPayNowInput = /^\d+(?:\.\d{1,2})?$/.test(payNowInput.trim());
+  const enteredPayNowPaise = validPayNowInput ? Math.round(Number(payNowInput) * 100) : null;
+  let payNowError = '';
+  if (isDeskPaymentMethod && payNowMode === 'partial' && totalCollectPaise > 0) {
+    if (enteredPayNowPaise === null) {
+      payNowError = 'Enter the amount customer is paying now (₹).';
+    } else if (enteredPayNowPaise <= 0) {
+      payNowError = 'Amount paying now must be greater than ₹0 (or select Pending).';
+    } else if (enteredPayNowPaise >= totalCollectPaise) {
+      payNowError = `Use Pay Full for the full ₹${formatPaiseAsRupees(totalCollectPaise)} amount.`;
+    }
+  }
+
+  const effectivePayNowPaise =
+    !isDeskPaymentMethod
+      ? 0
+      : payNowMode === 'partial' && !payNowError && enteredPayNowPaise !== null
+      ? enteredPayNowPaise
+      : totalCollectPaise;
+  const effectivePayNowRupees = Math.round(effectivePayNowPaise) / 100;
+  const remainingPendingAfterPayPaise = Math.max(0, totalCollectPaise - effectivePayNowPaise);
 
   const cashTenderedNum = parseFloat(cashTendered) || 0;
   const splitCashNum = parseFloat(splitCash) || 0;
   const splitUpiNum = parseFloat(splitUpi) || 0;
   const splitTotal = Math.round((splitCashNum + splitUpiNum) * 100) / 100;
-  const splitDifference = Math.round((totalCollectRupees - splitTotal) * 100) / 100;
+  const splitDifference = Math.round((effectivePayNowRupees - splitTotal) * 100) / 100;
   const isSplitValid = settleMethod === 'SPLIT'
     ? Math.abs(splitDifference) < 0.01 && splitCashNum > 0 && splitUpiNum > 0
     : true;
 
-  const cashPortion = settleMethod === 'SPLIT' ? splitCashNum : totalCollectRupees;
+  const cashPortion = settleMethod === 'SPLIT' ? splitCashNum : effectivePayNowRupees;
   const changeDue = Math.max(0, cashTenderedNum - cashPortion);
 
   // Transfer calculation helpers
@@ -256,28 +287,73 @@ export function EndSessionModal({
     ? Math.max(0, Number((activePass.remainingHours - passHoursToDeduct).toFixed(1)))
     : 0;
 
+  const syncSplitAmounts = (targetRupees: number) => {
+    if (targetRupees <= 0) {
+      setSplitCash('0');
+      setSplitUpi('0');
+      return;
+    }
+    const half = Math.floor(targetRupees / 2);
+    setSplitCash(half.toString());
+    setSplitUpi(String(Math.round((targetRupees - half) * 100) / 100));
+  };
+
   const handleSelectSplit = () => {
     setSettleMethod('SPLIT');
-    if (!splitCash && !splitUpi && totalCollectRupees > 0) {
-      const half = Math.floor(totalCollectRupees / 2);
-      setSplitCash(half.toString());
-      setSplitUpi((totalCollectRupees - half).toString());
-    }
+    syncSplitAmounts(effectivePayNowRupees);
   };
 
   const handleSplitCashChange = (val: string) => {
     setSplitCash(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0 && num <= totalCollectRupees) {
-      setSplitUpi(String(Math.round((totalCollectRupees - num) * 100) / 100));
+    if (!isNaN(num) && num >= 0 && num <= effectivePayNowRupees) {
+      setSplitUpi(String(Math.round((effectivePayNowRupees - num) * 100) / 100));
     }
   };
 
   const handleSplitUpiChange = (val: string) => {
     setSplitUpi(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0 && num <= totalCollectRupees) {
-      setSplitCash(String(Math.round((totalCollectRupees - num) * 100) / 100));
+    if (!isNaN(num) && num >= 0 && num <= effectivePayNowRupees) {
+      setSplitCash(String(Math.round((effectivePayNowRupees - num) * 100) / 100));
+    }
+  };
+
+  const togglePriorTab = (bookingId: string) => {
+    const nextIds = selectedPriorTabIds.includes(bookingId)
+      ? selectedPriorTabIds.filter((id) => id !== bookingId)
+      : [...selectedPriorTabIds, bookingId];
+    setSelectedPriorTabIds(nextIds);
+    if (settleMethod === 'SPLIT') {
+      const nextPrior = priorTabs
+        .filter((t) => nextIds.includes(t.bookingId))
+        .reduce((s, t) => s + t.amountPaise, 0);
+      const nextTotalRupees = Math.round(checkout.duePaise + nextPrior) / 100;
+      const targetPayRupees =
+        payNowMode === 'partial' && enteredPayNowPaise !== null && enteredPayNowPaise > 0
+          ? Math.min(nextTotalRupees, Math.round(enteredPayNowPaise) / 100)
+          : nextTotalRupees;
+      syncSplitAmounts(targetPayRupees);
+    }
+  };
+
+  const handlePayNowModeChange = (mode: 'full' | 'partial') => {
+    setPayNowMode(mode);
+    if (mode === 'full') {
+      setPayNowInput('');
+      if (settleMethod === 'SPLIT') {
+        syncSplitAmounts(totalCollectRupees);
+      }
+    } else if (settleMethod === 'SPLIT') {
+      syncSplitAmounts(0);
+    }
+  };
+
+  const handlePayNowInputChange = (val: string) => {
+    setPayNowInput(val);
+    if (settleMethod === 'SPLIT') {
+      const parsed = /^\d+(?:\.\d{1,2})?$/.test(val.trim()) ? Number(val) : 0;
+      syncSplitAmounts(parsed > 0 && parsed < totalCollectRupees ? parsed : 0);
     }
   };
 
@@ -295,6 +371,9 @@ export function EndSessionModal({
       setPriceMode('standard');
       setPriceInput('');
       setRefundConfirmed(false);
+      setSelectedPriorTabIds((target.priorPendingTabs || []).map((t) => t.bookingId).filter(Boolean));
+      setPayNowMode('full');
+      setPayNowInput('');
       setIsTransferMode(false);
       setSelectedTargetStationId('');
       setTransferDuration(60);
@@ -352,11 +431,12 @@ export function EndSessionModal({
 
   const handleConfirmEnd = async () => {
     if (priceError) return toast.error(priceError);
+    if (payNowError) return toast.error(payNowError);
     if (gatewayRefundRequired) return toast.error('Ask an administrator to process the online payment refund first.');
     if (checkout.refundPaise > 0 && !refundConfirmed) return toast.error('Confirm the refund was returned to the customer.');
     setSubmitting(true);
     try {
-      const additionalBookingIds = priorTabs.map((t) => t.bookingId).filter(Boolean);
+      const additionalBookingIds = selectedPriorTabs.map((t) => t.bookingId).filter(Boolean);
       const res = await fetch('/api/staff/sessions/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -367,6 +447,7 @@ export function EndSessionModal({
           extraMinutes: chargeOvertime ? extraMinutes : 0,
           passMinutes: sessionMinutes,
           settlePaymentMethod: settleMethod === 'SYNDICATE_PASS' ? 'SYNDICATE_PASS' : (totalCollectPaise > 0 ? settleMethod : undefined),
+          payNowPaise: isDeskPaymentMethod && payNowMode === 'partial' && totalCollectPaise > 0 ? effectivePayNowPaise : undefined,
           splitCashPaise: settleMethod === 'SPLIT' ? Math.round(splitCashNum * 100) : undefined,
           splitUpiPaise: settleMethod === 'SPLIT' ? Math.round(splitUpiNum * 100) : undefined,
           settleAdditionalBookingIds: additionalBookingIds.length > 0 ? additionalBookingIds : undefined,
@@ -916,12 +997,28 @@ export function EndSessionModal({
             {/* Checkout Pricing Section */}
             <div className="p-3.5 rounded-xl bg-ds-dark border border-ds-border space-y-2.5 text-xs">
               <div className="flex items-center justify-between font-heading font-bold text-white">
-                <span>Session checkout price</span>
+                <span>Current session price ({target.stationName})</span>
                 <span className="font-mono text-ds-ice">₹{(originalPricePaise / 100).toFixed(2)}</span>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 {(['standard', 'discount', 'offered'] as const).map((mode) => (
-                  <button key={mode} type="button" onClick={() => { setPriceMode(mode); setPriceInput(''); setRefundConfirmed(false); }}
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => {
+                      setPriceMode(mode);
+                      setPriceInput('');
+                      setRefundConfirmed(false);
+                      if (settleMethod === 'SPLIT') {
+                        const baseTotalRupees =
+                          Math.round(calculateSessionCheckout(originalPricePaise, alreadyPaidPaise, {}).duePaise + selectedPriorPaise) / 100;
+                        const nextPayRupees =
+                          payNowMode === 'partial' && enteredPayNowPaise !== null && enteredPayNowPaise > 0
+                            ? Math.min(baseTotalRupees, Math.round(enteredPayNowPaise) / 100)
+                            : baseTotalRupees;
+                        syncSplitAmounts(nextPayRupees);
+                      }
+                    }}
                     className={`rounded-lg border px-2 py-1.5 font-bold text-xs ${priceMode === mode ? 'border-ds-ice bg-ds-ice/20 text-white' : 'border-ds-border text-ds-text-muted'}`}>
                     {mode === 'standard' ? 'Standard' : mode === 'discount' ? 'Discount' : 'Edit price'}
                   </button>
@@ -929,16 +1026,40 @@ export function EndSessionModal({
               </div>
               {priceMode !== 'standard' && (
                 <label className="block text-ds-text-muted">
-                  {priceMode === 'discount' ? 'Discount amount (₹)' : 'Final offered price (₹)'}
+                  {priceMode === 'discount' ? 'Discount on current session (₹)' : 'New price for current session (₹)'}
                   <input type="number" min="0" step="0.01" inputMode="decimal" value={priceInput}
-                    onChange={(event) => { setPriceInput(event.target.value); setRefundConfirmed(false); }}
+                    onChange={(event) => {
+                      const val = event.target.value;
+                      setPriceInput(val);
+                      setRefundConfirmed(false);
+                      if (settleMethod === 'SPLIT') {
+                        const valid = /^\d+(?:\.\d{1,2})?$/.test(val.trim());
+                        const entered = valid ? Math.round(Number(val) * 100) : null;
+                        let nextDue = calculateSessionCheckout(originalPricePaise, alreadyPaidPaise, {}).duePaise;
+                        if (entered !== null) {
+                          try {
+                            nextDue = calculateSessionCheckout(
+                              originalPricePaise,
+                              alreadyPaidPaise,
+                              priceMode === 'discount' ? { discountPaise: entered } : { finalPricePaise: entered }
+                            ).duePaise;
+                          } catch {}
+                        }
+                        const nextTotalRupees = Math.round(nextDue + selectedPriorPaise) / 100;
+                        const nextPayRupees =
+                          payNowMode === 'partial' && enteredPayNowPaise !== null && enteredPayNowPaise > 0
+                            ? Math.min(nextTotalRupees, Math.round(enteredPayNowPaise) / 100)
+                            : nextTotalRupees;
+                        syncSplitAmounts(nextPayRupees);
+                      }
+                    }}
                     placeholder="0.00"
                     className="mt-1 w-full rounded-lg border border-ds-border bg-ds-surface px-3 py-1.5 font-mono text-white focus:border-ds-ice focus:outline-none" />
                 </label>
               )}
               {priceError && <p className="text-rose-400" role="alert">{priceError}</p>}
               <div className="flex items-center justify-between border-t border-ds-border pt-2 font-heading font-bold text-white">
-                <span>Final session price</span>
+                <span>Final current session price</span>
                 <span className="font-mono text-emerald-400">₹{(checkout.finalPricePaise / 100).toFixed(2)}</span>
               </div>
               {checkout.discountPaise > 0 && <p className="text-emerald-400">Discount: ₹{(checkout.discountPaise / 100).toFixed(2)}</p>}
@@ -984,12 +1105,48 @@ export function EndSessionModal({
                   </span>
                 </div>
 
-                {totalCollectPaise > 0 && (
+                {(totalCollectPaise > 0 || priorTabs.length > 0) && (
                   <div className="space-y-1.5 text-xs text-ds-text-dim">
-                    {priorTabs.length === 0 && checkout.duePaise > 0 && (
+                    {checkout.duePaise > 0 && (
                       <div className="flex items-center justify-between py-1 border-b border-amber-500/20">
-                        <span>Current Session Balance:</span>
+                        <span>Current Session ({target.stationName}):</span>
                         <span className="font-mono font-bold text-white">₹{(checkout.duePaise / 100).toFixed(2)}</span>
+                      </div>
+                    )}
+                    {priorTabs.length > 0 && (
+                      <div className="space-y-1.5 py-1.5 border-b border-amber-500/20">
+                        <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 block">
+                          Include Prior Pending Bills ({selectedPriorTabs.length}/{priorTabs.length}):
+                        </span>
+                        {priorTabs.map((pt) => {
+                          const checked = selectedPriorTabIds.includes(pt.bookingId);
+                          return (
+                            <div
+                              key={pt.bookingId}
+                              onClick={() => togglePriorTab(pt.bookingId)}
+                              className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border cursor-pointer transition-all ${
+                                checked
+                                  ? 'bg-cyan-950/40 border-cyan-500/40 text-cyan-100'
+                                  : 'bg-black/30 border-white/10 text-ds-text-dim opacity-70'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {checked ? (
+                                  <CheckSquare className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                ) : (
+                                  <SquareOutline className="w-3.5 h-3.5 text-ds-text-dim shrink-0" />
+                                )}
+                                <span className="truncate text-[11px]">
+                                  {pt.stationName}
+                                  {pt.bookingRef ? ` (${pt.bookingRef})` : ''}
+                                </span>
+                              </div>
+                              <span className="font-mono font-bold text-amber-300 shrink-0">
+                                +₹{formatPaiseAsRupees(pt.amountPaise)}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     {overtimePaise > 0 && (
@@ -999,8 +1156,8 @@ export function EndSessionModal({
                       </div>
                     )}
                     <div className="flex items-center justify-between pt-1 text-sm font-heading font-black text-amber-300">
-                      <span>{priorTabs.length > 0 ? 'Combined Multi-Game Bill:' : 'Total Desk Collection:'}</span>
-                      <span className="text-base font-mono text-white">₹{totalCollectRupees}</span>
+                      <span>{selectedPriorTabs.length > 0 ? 'Combined Total Due:' : 'Total Desk Collection:'}</span>
+                      <span className="text-base font-mono text-white">₹{formatPaiseAsRupees(totalCollectPaise)}</span>
                     </div>
                   </div>
                 )}
@@ -1027,7 +1184,7 @@ export function EndSessionModal({
                       type="button"
                       onClick={() => {
                         setSettleMethod('UPI');
-                        if (totalCollectRupees > 0) {
+                        if (effectivePayNowRupees > 0) {
                           setShowQrPopup(true);
                         }
                       }}
@@ -1081,6 +1238,72 @@ export function EndSessionModal({
                       </button>
                     )}
                   </div>
+
+                  {/* Partial Payment Selector (Pay Full vs Part Pay Now) */}
+                  {isDeskPaymentMethod && totalCollectPaise > 0 && (
+                    <div className="p-3 rounded-xl bg-black/45 border border-amber-500/25 space-y-2.5 mt-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-mono uppercase tracking-wider text-ds-text-dim">
+                          Collection Amount:
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePayNowModeChange('full')}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-heading font-bold border transition-all ${
+                              payNowMode === 'full'
+                                ? 'bg-emerald-500/25 border-emerald-400 text-white'
+                                : 'bg-ds-surface/60 border-ds-border text-ds-text-muted hover:text-white'
+                            }`}
+                          >
+                            Pay Full (₹{formatPaiseAsRupees(totalCollectPaise)})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePayNowModeChange('partial')}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-heading font-bold border transition-all ${
+                              payNowMode === 'partial'
+                                ? 'bg-cyan-500/25 border-cyan-400 text-white'
+                                : 'bg-ds-surface/60 border-ds-border text-ds-text-muted hover:text-white'
+                            }`}
+                          >
+                            Part Pay (Balance Later)
+                          </button>
+                        </div>
+                      </div>
+
+                      {payNowMode === 'partial' && (
+                        <div className="space-y-2 pt-1.5 border-t border-white/10">
+                          <div className="flex items-center justify-between gap-3">
+                            <label className="text-[11px] font-mono text-cyan-300 font-semibold shrink-0">
+                              Paying Now (₹):
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              step="0.01"
+                              placeholder="e.g. 200"
+                              value={payNowInput}
+                              onChange={(e) => handlePayNowInputChange(e.target.value)}
+                              className="w-36 bg-ds-dark border border-cyan-400/50 rounded-lg px-2.5 py-1.5 text-sm text-white font-mono text-right focus:border-cyan-300 focus:outline-none"
+                            />
+                          </div>
+                          {payNowError ? (
+                            <p className="text-[11px] text-rose-400 font-mono">{payNowError}</p>
+                          ) : (
+                            <div className="flex items-center justify-between text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30">
+                              <span className="text-emerald-300 font-bold">
+                                Collect Now: ₹{formatPaiseAsRupees(effectivePayNowPaise)}
+                              </span>
+                              <span className="text-amber-300 font-bold">
+                                Remaining Pending: ₹{formatPaiseAsRupees(remainingPendingAfterPayPaise)}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Syndicate Pass Deduction Card */}
                   {settleMethod === 'SYNDICATE_PASS' && activePass && (
@@ -1136,7 +1359,7 @@ export function EndSessionModal({
                         <span>Mark Payment as Pending</span>
                       </div>
                       <p className="text-[11px] text-amber-100/90 leading-relaxed">
-                        Station <strong>{target.stationName}</strong> will instantly switch to <strong>AVAILABLE</strong> for new players. The balance of <strong>₹{totalCollectRupees}</strong> will be stored in the <strong>Pending</strong> section on the sidebar for later collection.
+                        Station <strong>{target.stationName}</strong> will instantly switch to <strong>AVAILABLE</strong> for new players. Current session balance of <strong>₹{formatPaiseAsRupees(checkout.duePaise)}</strong> moves to <strong>Pending</strong>{selectedPriorTabs.length > 0 ? ` (alongside existing ₹${formatPaiseAsRupees(selectedPriorPaise)} pending)` : ''}.
                       </p>
                     </div>
                   )}
@@ -1147,7 +1370,7 @@ export function EndSessionModal({
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-amber-300 font-heading font-bold uppercase tracking-wider flex items-center gap-1.5">
                           <Layers className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Split Payment Distribution</span>
+                          <span>Split Payment Distribution (₹{effectivePayNowRupees})</span>
                         </span>
                         <span className={`text-[11px] font-mono font-bold ${isSplitValid ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {isSplitValid
@@ -1170,7 +1393,7 @@ export function EndSessionModal({
                           <input
                             type="number"
                             min="0"
-                            max={totalCollectRupees}
+                            max={effectivePayNowRupees}
                             placeholder="0"
                             value={splitCash}
                             onChange={(e) => handleSplitCashChange(e.target.value)}
@@ -1198,7 +1421,7 @@ export function EndSessionModal({
                           <input
                             type="number"
                             min="0"
-                            max={totalCollectRupees}
+                            max={effectivePayNowRupees}
                             placeholder="0"
                             value={splitUpi}
                             onChange={(e) => handleSplitUpiChange(e.target.value)}
@@ -1214,7 +1437,7 @@ export function EndSessionModal({
                     <div className="p-2.5 rounded-xl bg-black/50 border border-white/10 space-y-2 mt-2">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="text-ds-text-dim uppercase font-mono">Cash Change Helper:</span>
-                        {cashTenderedNum >= totalCollectRupees && cashTenderedNum > 0 && (
+                        {cashTenderedNum >= effectivePayNowRupees && cashTenderedNum > 0 && (
                           <Badge variant="success" size="sm" className="font-mono text-[10px] animate-in zoom-in-75">
                             Change to return: ₹{changeDue}
                           </Badge>
@@ -1231,7 +1454,7 @@ export function EndSessionModal({
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() => setCashTendered(totalCollectRupees.toString())}
+                            onClick={() => setCashTendered(effectivePayNowRupees.toString())}
                             className="px-2 py-1 text-[10px] font-mono font-bold rounded bg-ds-surface border border-ds-border hover:border-emerald-500 text-emerald-400"
                           >
                             Exact
@@ -1252,7 +1475,7 @@ export function EndSessionModal({
                     <div className="p-2.5 rounded-xl bg-cyan-950/30 border border-cyan-500/30 text-xs text-ds-text-dim flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
-                        <span className="truncate">Scan counter UPI QR to collect ₹{totalCollectRupees}.</span>
+                        <span className="truncate">Scan counter UPI QR to collect ₹{effectivePayNowRupees}.</span>
                       </div>
                       <button
                         type="button"
@@ -1311,10 +1534,12 @@ export function EndSessionModal({
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <CheckCircle2 className={`w-3.5 h-3.5 ${settleMethod === 'PENDING' ? 'text-amber-400' : 'text-emerald-400'} shrink-0`} />
+                  <CheckCircle2 className={`w-3.5 h-3.5 ${settleMethod === 'PENDING' || remainingPendingAfterPayPaise > 0 ? 'text-amber-400' : 'text-emerald-400'} shrink-0`} />
                   <span>
                     {settleMethod === 'PENDING' ? (
-                      <>Payment of <strong className="text-amber-300">₹{totalCollectRupees}</strong> moves to <strong className="text-amber-400">PENDING</strong> in Pending section.</>
+                      <>Current session balance of <strong className="text-amber-300">₹{formatPaiseAsRupees(checkout.duePaise)}</strong> moves to <strong className="text-amber-400">PENDING</strong> in Pending section.</>
+                    ) : isDeskPaymentMethod && payNowMode === 'partial' && remainingPendingAfterPayPaise > 0 ? (
+                      <>Collects <strong className="text-emerald-300">₹{formatPaiseAsRupees(effectivePayNowPaise)}</strong> now; keeps <strong className="text-amber-300">₹{formatPaiseAsRupees(remainingPendingAfterPayPaise)}</strong> in Pending.</>
                     ) : (
                       <>Booking status moves to <strong className="text-white">COMPLETED</strong> in reservation history.</>
                     )}
@@ -1366,7 +1591,15 @@ export function EndSessionModal({
                   size="sm"
                   type="button"
                   onClick={handleConfirmEnd}
-                  disabled={submitting || transferring || Boolean(priceError) || gatewayRefundRequired || (checkout.refundPaise > 0 && !refundConfirmed) || (settleMethod === 'SPLIT' && !isSplitValid)}
+                  disabled={
+                    submitting ||
+                    transferring ||
+                    Boolean(priceError) ||
+                    Boolean(payNowError) ||
+                    gatewayRefundRequired ||
+                    (checkout.refundPaise > 0 && !refundConfirmed) ||
+                    (settleMethod === 'SPLIT' && !isSplitValid)
+                  }
                   className={`text-xs sm:text-sm font-bold flex items-center gap-1.5 py-1.5 sm:py-2 px-3.5 sm:px-4 ${
                     settleMethod === 'SYNDICATE_PASS'
                       ? 'bg-purple-600 hover:bg-purple-500 text-white shadow-md shadow-purple-500/20'
@@ -1388,7 +1621,9 @@ export function EndSessionModal({
                       : settleMethod === 'SYNDICATE_PASS'
                       ? `Deduct ${passHoursToDeduct}h (${sessionMinutes}m) & End Session`
                       : settleMethod === 'PENDING'
-                      ? `End Session & Mark ₹${totalCollectRupees} as Pending`
+                      ? `End Session & Mark ₹${formatPaiseAsRupees(checkout.duePaise)} as Pending`
+                      : isDeskPaymentMethod && payNowMode === 'partial' && remainingPendingAfterPayPaise > 0
+                      ? `Collect ₹${effectivePayNowRupees} & Keep ₹${formatPaiseAsRupees(remainingPendingAfterPayPaise)} Pending`
                       : settleMethod === 'SPLIT'
                       ? `Collect ₹${splitCashNum} Cash + ₹${splitUpiNum} UPI & End`
                       : totalCollectPaise > 0
@@ -1405,7 +1640,7 @@ export function EndSessionModal({
       <QrPaymentModal
         isOpen={showQrPopup}
         onClose={() => setShowQrPopup(false)}
-        amountRupees={settleMethod === 'SPLIT' ? splitUpiNum : totalCollectRupees}
+        amountRupees={settleMethod === 'SPLIT' ? splitUpiNum : effectivePayNowRupees}
         customerName={target.customerName}
         stationName={target.stationName}
         bookingRef={target.bookingRef}

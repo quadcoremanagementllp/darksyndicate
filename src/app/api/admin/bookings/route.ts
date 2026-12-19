@@ -6,6 +6,7 @@ import { canDeleteReservation, reservationCreatorId } from '@/lib/staffReservati
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { staffBookingDayRange, staffBookingDateRange } from '@/lib/staffBookingViews';
+import { isMatchingCustomerTab } from '@/lib/pendingPayments';
 
 const patchBookingSchema = z.object({
   bookingId: z.string().min(1),
@@ -154,7 +155,7 @@ export async function GET(req: NextRequest) {
         booking: {
           include: {
             station: true,
-            user: { select: { firstName: true, lastName: true, phone: true } },
+            user: { select: { firstName: true, lastName: true, email: true, phone: true } },
           },
         },
       },
@@ -170,6 +171,7 @@ export async function GET(req: NextRequest) {
       gameTitle: string | null;
       customerName: string;
       customerPhone: string | null;
+      customerEmail: string | null;
       userId: string;
       amountPaise: number;
     }>();
@@ -179,6 +181,7 @@ export async function GET(req: NextRequest) {
       const existing = pendingByBooking.get(p.bookingId);
       const custName = p.booking.customerName || `${p.booking.user?.firstName || 'Gamer'} ${p.booking.user?.lastName || ''}`.trim();
       const custPhone = p.booking.customerPhone || p.booking.user?.phone || null;
+      const custEmail = p.booking.user?.email || null;
       if (existing) {
         existing.amountPaise += p.amountPaise;
       } else {
@@ -191,6 +194,7 @@ export async function GET(req: NextRequest) {
           gameTitle: p.booking.gameTitle || null,
           customerName: custName,
           customerPhone: custPhone,
+          customerEmail: custEmail,
           userId: p.booking.userId,
           amountPaise: p.amountPaise,
         });
@@ -258,10 +262,11 @@ export async function GET(req: NextRequest) {
 
       const currentPhoneRaw = booking.customerPhone || booking.user?.phone || '';
       const currentPhoneDigits = currentPhoneRaw.replace(/\D/g, '').slice(-10);
+      const currentEmailRaw = booking.user?.email || null;
       const currentNameRaw = (
         booking.customerName ||
         `${booking.user?.firstName || ''} ${booking.user?.lastName || ''}`
-      ).trim().toLowerCase();
+      ).trim();
 
       // Check explicit link in notes: [TRANSFERRED_FROM: bookingId=xxx...]
       const noteTransferredMatch = booking.notes?.match(/\[TRANSFERRED_FROM:\s*bookingId=([a-zA-Z0-9_-]+)/i);
@@ -278,15 +283,23 @@ export async function GET(req: NextRequest) {
           amountPaise: pb.amountPaise,
         });
       } else if (hasActiveFloorSession || booking.status === 'PENDING' || booking.status === 'IN_PROGRESS') {
-        // Match by phone / name / userId for active or pending bookings
+        // Match by phone / real non-guest userId / non-generic name for active or pending bookings
         for (const [bId, pb] of pendingByBooking.entries()) {
           if (bId === booking.id) continue;
-          const pbPhoneDigits = (pb.customerPhone || '').replace(/\D/g, '').slice(-10);
-          const pbName = (pb.customerName || '').trim().toLowerCase();
-          const isMatch =
-            (currentPhoneDigits.length === 10 && pbPhoneDigits === currentPhoneDigits) ||
-            (booking.userId && pb.userId === booking.userId && booking.userId !== 'guest') ||
-            (currentNameRaw.length >= 2 && pbName === currentNameRaw);
+          const isMatch = isMatchingCustomerTab(
+            {
+              userId: booking.userId,
+              email: currentEmailRaw,
+              phone: currentPhoneRaw,
+              name: currentNameRaw,
+            },
+            {
+              userId: pb.userId,
+              email: pb.customerEmail,
+              phone: pb.customerPhone,
+              name: pb.customerName,
+            }
+          );
 
           if (isMatch) {
             priorPendingTabs.push({

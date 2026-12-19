@@ -1,10 +1,12 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { apiSuccess, ConflictError, ForbiddenError, handleApiError, NotFoundError, ValidationError } from '@/lib/errors';
+import { apiSuccess, ForbiddenError, handleApiError, NotFoundError, ValidationError } from '@/lib/errors';
 import { requireRole } from '@/lib/session';
 import { canManageStaffSession, sessionHourlyRatePaise, sessionPlayerCount } from '@/lib/staffSessionRules';
 import { calculateSessionCheckout } from '@/lib/sessionCheckout';
 import { getGamerActivePass, redeemMembershipHours } from '@/lib/memberships';
+import { allocatePartialSettlement } from '@/lib/pendingPayments';
+import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 
 const endSessionSchema = z.object({
@@ -14,6 +16,7 @@ const endSessionSchema = z.object({
   extraMinutes: z.number().optional(),
   passMinutes: z.number().int().min(15).max(600).optional(),
   settlePaymentMethod: z.enum(['CASH', 'UPI', 'CARD', 'SPLIT', 'PENDING', 'SYNDICATE_PASS']).optional(),
+  payNowPaise: z.number().int().min(0).max(100_000_000).optional(),
   splitCashPaise: z.number().int().min(0).optional(),
   splitUpiPaise: z.number().int().min(0).optional(),
   transferTab: z.boolean().optional(),
@@ -23,17 +26,255 @@ const endSessionSchema = z.object({
   refundConfirmed: z.boolean().optional(),
 });
 
+async function settleDeskOrPartialCheckout(params: {
+  tx: Prisma.TransactionClient;
+  bookingId: string;
+  userId: string;
+  bookingNotes: string | null | undefined;
+  stationName: string;
+  currentDuePaise: number;
+  finalPricePaise: number;
+  currentPendingPaymentIds: string[];
+  settlePaymentMethod: 'CASH' | 'UPI' | 'CARD' | 'SPLIT' | undefined;
+  payNowPaise: number | undefined;
+  splitCashPaise: number | undefined;
+  splitUpiPaise: number | undefined;
+  settleAdditionalBookingIds: string[] | undefined;
+  staffUserId: string;
+  staffName: string;
+}) {
+  const {
+    tx,
+    bookingId,
+    userId,
+    bookingNotes,
+    stationName,
+    currentDuePaise,
+    finalPricePaise,
+    currentPendingPaymentIds,
+    settlePaymentMethod,
+    payNowPaise,
+    splitCashPaise,
+    splitUpiPaise,
+    settleAdditionalBookingIds,
+    staffUserId,
+    staffName,
+  } = params;
+
+  const additionalIds = [...new Set((settleAdditionalBookingIds || []).filter((id) => id && id !== bookingId))];
+  const priorBookings = additionalIds.length > 0
+    ? await tx.booking.findMany({
+        where: { id: { in: additionalIds } },
+        include: {
+          payments: {
+            where: { status: 'PENDING' },
+            select: { id: true, amountPaise: true },
+          },
+        },
+        orderBy: [{ startTime: 'asc' }, { createdAt: 'asc' }],
+      })
+    : [];
+
+  type FifoBill = {
+    bookingId: string;
+    userId: string;
+    notes: string | null;
+    duePaise: number;
+    isCurrent: boolean;
+    pendingPaymentIds: string[];
+  };
+
+  const fifoBills: FifoBill[] = [];
+  for (const pb of priorBookings) {
+    const due = pb.payments.reduce((s, p) => s + p.amountPaise, 0);
+    if (due > 0) {
+      fifoBills.push({
+        bookingId: pb.id,
+        userId: pb.userId,
+        notes: pb.notes,
+        duePaise: due,
+        isCurrent: false,
+        pendingPaymentIds: pb.payments.map((p) => p.id),
+      });
+    }
+  }
+
+  fifoBills.push({
+    bookingId,
+    userId,
+    notes: bookingNotes || null,
+    duePaise: Math.max(0, currentDuePaise),
+    isCurrent: true,
+    pendingPaymentIds: currentPendingPaymentIds,
+  });
+
+  const totalCombinedDuePaise = fifoBills.reduce((s, b) => s + b.duePaise, 0);
+  const effectivePayNowPaise = payNowPaise !== undefined ? payNowPaise : totalCombinedDuePaise;
+
+  if (effectivePayNowPaise > totalCombinedDuePaise) {
+    throw new ValidationError(
+      `Paying amount (₹${(effectivePayNowPaise / 100).toFixed(2)}) cannot exceed total bill (₹${(totalCombinedDuePaise / 100).toFixed(2)}).`
+    );
+  }
+
+  if (totalCombinedDuePaise === 0) {
+    if (currentPendingPaymentIds.length > 0) {
+      await tx.payment.deleteMany({ where: { id: { in: currentPendingPaymentIds } } }).catch(async () => {
+        await tx.payment.updateMany({ where: { id: { in: currentPendingPaymentIds } }, data: { status: 'FAILED' } });
+      });
+    }
+    return { collectedPaise: 0, remainingPendingPaise: 0 };
+  }
+
+  const allocMethod: 'CASH' | 'UPI' | 'SPLIT' | 'PENDING' =
+    effectivePayNowPaise === 0
+      ? 'PENDING'
+      : settlePaymentMethod === 'SPLIT'
+      ? 'SPLIT'
+      : settlePaymentMethod === 'UPI'
+      ? 'UPI'
+      : 'CASH';
+
+  let allocations;
+  try {
+    allocations = allocatePartialSettlement(
+      fifoBills.map((b) => b.duePaise),
+      effectivePayNowPaise,
+      allocMethod,
+      splitCashPaise || 0,
+      splitUpiPaise || 0
+    );
+  } catch (error) {
+    throw new ValidationError(error instanceof Error ? error.message : 'Invalid checkout payment split');
+  }
+
+  const now = new Date();
+  const singleMethodForDb: 'CASH' | 'UPI' | 'OTHER' =
+    settlePaymentMethod === 'UPI' ? 'UPI' : settlePaymentMethod === 'CARD' ? 'OTHER' : 'CASH';
+  const isCombined = fifoBills.length > 1;
+  const spendByUserId = new Map<string, number>();
+
+  for (let i = 0; i < fifoBills.length; i++) {
+    const bill = fifoBills[i];
+    const alloc = allocations[i];
+
+    // If a prior bill wasn't paid down at all, preserve its existing PENDING payment as-is
+    if (!bill.isCurrent && alloc.paidNowPaise === 0) {
+      continue;
+    }
+
+    if (bill.pendingPaymentIds.length > 0) {
+      await tx.payment.deleteMany({ where: { id: { in: bill.pendingPaymentIds } } }).catch(async () => {
+        await tx.payment.updateMany({ where: { id: { in: bill.pendingPaymentIds } }, data: { status: 'FAILED' } });
+      });
+    }
+
+    if (alloc.cashPaise > 0) {
+      await tx.payment.create({
+        data: {
+          bookingId: bill.bookingId,
+          userId: bill.userId,
+          amountPaise: alloc.cashPaise,
+          method: singleMethodForDb === 'OTHER' && settlePaymentMethod === 'CARD' ? 'OTHER' : 'CASH',
+          status: 'COMPLETED',
+          paidAt: now,
+          recordedByStaffId: staffUserId,
+          notes:
+            settlePaymentMethod === 'SPLIT'
+              ? `Split payment: Cash portion (₹${(alloc.cashPaise / 100).toFixed(2)}) collected by ${staffName}`
+              : bill.isCurrent
+              ? `Session checkout collected via ${singleMethodForDb} by ${staffName}; final price ₹${(finalPricePaise / 100).toFixed(2)}`
+              : `Desk tab settled (${singleMethodForDb}) in combined bill by ${staffName}`,
+        },
+      });
+    }
+
+    if (alloc.upiPaise > 0) {
+      await tx.payment.create({
+        data: {
+          bookingId: bill.bookingId,
+          userId: bill.userId,
+          amountPaise: alloc.upiPaise,
+          method: 'UPI',
+          status: 'COMPLETED',
+          paidAt: now,
+          recordedByStaffId: staffUserId,
+          notes:
+            settlePaymentMethod === 'SPLIT'
+              ? `Split payment: UPI/GPay portion (₹${(alloc.upiPaise / 100).toFixed(2)}) collected by ${staffName}`
+              : bill.isCurrent
+              ? `Session checkout collected via UPI by ${staffName}; final price ₹${(finalPricePaise / 100).toFixed(2)}`
+              : `Desk tab settled (UPI) in combined bill by ${staffName}`,
+        },
+      });
+    }
+
+    if (alloc.remainingPendingPaise > 0) {
+      await tx.payment.create({
+        data: {
+          bookingId: bill.bookingId,
+          userId: bill.userId,
+          amountPaise: alloc.remainingPendingPaise,
+          method: 'OTHER',
+          status: 'PENDING',
+          recordedByStaffId: staffUserId,
+          notes:
+            alloc.paidNowPaise > 0
+              ? `Remaining pending (₹${(alloc.remainingPendingPaise / 100).toFixed(2)}) after partial ₹${(alloc.paidNowPaise / 100).toFixed(2)} paid on ${stationName} by ${staffName}`
+              : `Pending exit payment (₹${(alloc.remainingPendingPaise / 100).toFixed(2)}) marked by ${staffName}`,
+        },
+      });
+
+      const pendingTag =
+        alloc.paidNowPaise > 0
+          ? `[PENDING_SETTLEMENT: ₹${(alloc.remainingPendingPaise / 100).toFixed(2)} remaining pending after ₹${(alloc.paidNowPaise / 100).toFixed(2)} paid by ${staffName}]`
+          : `[PENDING_SETTLEMENT: ₹${(alloc.remainingPendingPaise / 100).toFixed(2)} pending collection marked by ${staffName}]`;
+
+      await tx.booking.update({
+        where: { id: bill.bookingId },
+        data: {
+          notes: `${bill.notes || ''}\n${pendingTag}`.trim(),
+        },
+      });
+    } else if (!bill.isCurrent && isCombined && alloc.paidNowPaise > 0) {
+      await tx.booking.update({
+        where: { id: bill.bookingId },
+        data: {
+          status: 'COMPLETED',
+          notes: `${bill.notes || ''}\n[Payment settled: ₹${(alloc.paidNowPaise / 100).toFixed(2)} in combined checkout on ${stationName} by ${staffName}]`.trim(),
+        },
+      });
+    }
+
+    if (alloc.paidNowPaise > 0 && bill.userId) {
+      spendByUserId.set(bill.userId, (spendByUserId.get(bill.userId) || 0) + alloc.paidNowPaise);
+    }
+  }
+
+  for (const [uid, addSpend] of spendByUserId.entries()) {
+    if (addSpend > 0) {
+      await tx.customerProfile.updateMany({
+        where: { userId: uid },
+        data: { totalSpent: { increment: addSpend } },
+      });
+    }
+  }
+
+  return {
+    collectedPaise: effectivePayNowPaise,
+    remainingPendingPaise: totalCombinedDuePaise - effectivePayNowPaise,
+  };
+}
+
 export async function POST(req: NextRequest) {
   try {
     const staffSession = await requireRole('STAFF', 'ADMIN', 'SUPER_ADMIN');
     const staffName = `${staffSession.firstName} ${staffSession.lastName}`.trim();
     const body = await req.json();
-    const { sessionId, stationId, bookingId, extraMinutes, passMinutes, settlePaymentMethod, splitCashPaise, splitUpiPaise, transferTab, settleAdditionalBookingIds, discountPaise, finalPricePaise, refundConfirmed } = endSessionSchema.parse(body);
+    const { sessionId, stationId, bookingId, extraMinutes, passMinutes, settlePaymentMethod, payNowPaise, splitCashPaise, splitUpiPaise, transferTab, settleAdditionalBookingIds, discountPaise, finalPricePaise, refundConfirmed } = endSessionSchema.parse(body);
     if (discountPaise !== undefined && finalPricePaise !== undefined) {
       throw new ValidationError('Choose a discount or a final price, not both.');
     }
-    const chosenMethod: 'CASH' | 'UPI' | 'OTHER' =
-      settlePaymentMethod === 'UPI' ? 'UPI' : settlePaymentMethod === 'CARD' ? 'OTHER' : 'CASH';
 
     if (!sessionId && !stationId && !bookingId) {
       throw new NotFoundError('Either sessionId, stationId, or bookingId is required');
@@ -173,6 +414,7 @@ export async function POST(req: NextRequest) {
         });
 
         // Store the final offered price and its discount with the completed booking.
+        let settlementMeta = { collectedPaise: 0, remainingPendingPaise: 0 };
         if (session.bookingId) {
           const currentDiscount = session.booking?.discountPaise || 0;
           await tx.booking.update({
@@ -242,109 +484,7 @@ export async function POST(req: NextRequest) {
               });
             }
           } else {
-            // Delete temporary draft tab placeholder lines upon final checkout so no ghost records remain
-            if (payments.some((payment) => payment.status === 'PENDING')) {
-              try {
-                await tx.payment.deleteMany({
-                  where: {
-                    bookingId: session.bookingId,
-                    status: 'PENDING',
-                  },
-                });
-              } catch {
-                await tx.payment.updateMany({
-                  where: {
-                    bookingId: session.bookingId,
-                    status: 'PENDING',
-                  },
-                  data: { status: 'FAILED' },
-                });
-              }
-            }
-            // Also settle any linked prior bookings (e.g. PS5 open tab carried over to Snooker)
-            let priorPaidSum = 0;
-            if (settleAdditionalBookingIds && settleAdditionalBookingIds.length > 0) {
-              const priorPending = await tx.payment.findMany({
-                where: {
-                  bookingId: { in: settleAdditionalBookingIds },
-                  status: 'PENDING',
-                },
-                select: { id: true, amountPaise: true, userId: true },
-              });
-
-              if (priorPending.length > 0) {
-                priorPaidSum = priorPending.reduce((sum, p) => sum + p.amountPaise, 0);
-                await tx.payment.updateMany({
-                  where: {
-                    bookingId: { in: settleAdditionalBookingIds },
-                    status: 'PENDING',
-                  },
-                  data: {
-                    status: 'COMPLETED',
-                    method: settlePaymentMethod === 'SPLIT' ? 'OTHER' : chosenMethod,
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Desk tab settled (${settlePaymentMethod === 'SPLIT' ? 'Split payment' : chosenMethod}) in combined multi-game bill by ${staffName}`,
-                  },
-                });
-
-                for (const pp of priorPending) {
-                  if (pp.amountPaise > 0) {
-                    await tx.customerProfile.updateMany({
-                      where: { userId: pp.userId },
-                      data: { totalSpent: { increment: pp.amountPaise } },
-                    });
-                  }
-                }
-              }
-            }
-
-            const totalDueAtDesk = checkout.duePaise + priorPaidSum;
-
-            if (settlePaymentMethod === 'SPLIT') {
-              const cashPaise = splitCashPaise || 0;
-              const upiPaise = splitUpiPaise || 0;
-              if (cashPaise + upiPaise !== totalDueAtDesk) {
-                throw new ValidationError(`Split amounts (Cash ₹${(cashPaise / 100).toFixed(2)} + UPI ₹${(upiPaise / 100).toFixed(2)}) must equal total bill ₹${(totalDueAtDesk / 100).toFixed(2)}.`);
-              }
-
-              if (cashPaise > 0 && session.booking) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: session.bookingId,
-                    userId: session.booking.userId,
-                    amountPaise: cashPaise,
-                    method: 'CASH',
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Split payment: Cash portion (₹${(cashPaise / 100).toFixed(2)}) collected by ${staffName}`,
-                  },
-                });
-              }
-
-              if (upiPaise > 0 && session.booking) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: session.bookingId,
-                    userId: session.booking.userId,
-                    amountPaise: upiPaise,
-                    method: 'UPI',
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Split payment: UPI/GPay portion (₹${(upiPaise / 100).toFixed(2)}) collected by ${staffName}`,
-                  },
-                });
-              }
-
-              if (checkout.duePaise > 0 && session.booking) {
-                await tx.customerProfile.updateMany({
-                  where: { userId: session.booking.userId },
-                  data: { totalSpent: { increment: checkout.duePaise } },
-                });
-              }
-            } else if (
+            if (
               settlePaymentMethod === 'SYNDICATE_PASS' ||
               (!settlePaymentMethod && Boolean(
                 session.booking?.membershipPlanName ||
@@ -354,6 +494,15 @@ export async function POST(req: NextRequest) {
                 ))
               ))
             ) {
+              // Delete temporary draft tab placeholder lines upon Syndicate Pass checkout
+              if (payments.some((payment) => payment.status === 'PENDING')) {
+                try {
+                  await tx.payment.deleteMany({ where: { bookingId: session.bookingId, status: 'PENDING' } });
+                } catch {
+                  await tx.payment.updateMany({ where: { bookingId: session.bookingId, status: 'PENDING' }, data: { status: 'FAILED' } });
+                }
+              }
+
               // Syndicate Pass hour deduction flow
               const activePass = await getGamerActivePass({
                 userId: session.booking?.userId,
@@ -416,27 +565,24 @@ export async function POST(req: NextRequest) {
                   },
                 });
               }
-            } else {
-              // Standard single method payment
-              if (checkout.duePaise > 0 && session.booking) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: session.bookingId,
-                    userId: session.booking.userId,
-                    amountPaise: checkout.duePaise,
-                    method: chosenMethod,
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Final session checkout collected via ${chosenMethod} by ${staffName}; final price ₹${(checkout.finalPricePaise / 100).toFixed(2)}`,
-                  },
-                });
-
-                await tx.customerProfile.updateMany({
-                  where: { userId: session.booking.userId },
-                  data: { totalSpent: { increment: checkout.duePaise } },
-                });
-              }
+            } else if (session.booking) {
+              settlementMeta = await settleDeskOrPartialCheckout({
+                tx,
+                bookingId: session.bookingId,
+                userId: session.booking.userId,
+                bookingNotes: session.booking.notes,
+                stationName: session.station?.name || 'station',
+                currentDuePaise: checkout.duePaise,
+                finalPricePaise: checkout.finalPricePaise,
+                currentPendingPaymentIds: payments.filter((p) => p.status === 'PENDING').map((p) => p.id),
+                settlePaymentMethod,
+                payNowPaise,
+                splitCashPaise,
+                splitUpiPaise,
+                settleAdditionalBookingIds,
+                staffUserId: staffSession.userId,
+                staffName,
+              });
             }
           }
         }
@@ -464,22 +610,26 @@ export async function POST(req: NextRequest) {
               finalPricePaise: checkout.finalPricePaise,
               discountPaise: checkout.discountPaise,
               refundedPaise: checkout.refundPaise,
+              collectedNowPaise: settlementMeta.collectedPaise,
+              remainingPendingPaise: settlementMeta.remainingPendingPaise,
               staffName,
               transferTab: Boolean(transferTab),
               settledAdditional: settleAdditionalBookingIds || [],
             },
           },
         }).catch(() => {});
-        return checkout;
+        return { ...checkout, ...settlementMeta };
       });
 
       return apiSuccess({
         transferred: Boolean(transferTab),
-        isPending: settlePaymentMethod === 'PENDING',
+        isPending: settlePaymentMethod === 'PENDING' || checkoutResult.remainingPendingPaise > 0,
         message: settlePaymentMethod === 'PENDING'
           ? `Session on ${session.station?.name || 'station'} ended. Station is now Available. Payment of ₹${(checkoutResult.duePaise / 100).toFixed(2)} moved to Pending payments.`
           : transferTab
           ? `Session on ${session.station?.name || 'station'} ended and station is now Available! Open tab preserved for next game.`
+          : checkoutResult.remainingPendingPaise > 0
+          ? `Session ended on ${session.station?.name || 'station'}. Collected ₹${(checkoutResult.collectedPaise / 100).toFixed(2)}; ₹${(checkoutResult.remainingPendingPaise / 100).toFixed(2)} kept in Pending.`
           : `Session on ${session.station?.name || 'station'} ended at ₹${(checkoutResult.finalPricePaise / 100).toFixed(2)}. Station is now Available.`,
         extraMinutes: overtimeMinutes,
         overtimePaise,
@@ -514,6 +664,7 @@ export async function POST(req: NextRequest) {
       const overtimePaise = overtimeMinutes > 0 ? Math.round(hourlyRatePaise * (overtimeMinutes / 60)) : 0;
 
       const fallbackResult = await prisma.$transaction(async (tx) => {
+        let settlementMeta = { collectedPaise: 0, remainingPendingPaise: 0 };
         let checkout: ReturnType<typeof calculateSessionCheckout> = {
           finalPricePaise: fallbackBooking?.totalPricePaise || 0,
           discountPaise: 0,
@@ -590,102 +741,7 @@ export async function POST(req: NextRequest) {
               });
             }
           } else if (!transferTab) {
-            if (payments.some((p) => p.status === 'PENDING')) {
-              try {
-                await tx.payment.deleteMany({
-                  where: { bookingId: fallbackBooking.id, status: 'PENDING' },
-                });
-              } catch {
-                await tx.payment.updateMany({
-                  where: { bookingId: fallbackBooking.id, status: 'PENDING' },
-                  data: { status: 'FAILED' },
-                });
-              }
-            }
-
-            let priorPaidSum = 0;
-            if (settleAdditionalBookingIds && settleAdditionalBookingIds.length > 0) {
-              const priorPending = await tx.payment.findMany({
-                where: {
-                  bookingId: { in: settleAdditionalBookingIds },
-                  status: 'PENDING',
-                },
-                select: { id: true, amountPaise: true, userId: true },
-              });
-
-              if (priorPending.length > 0) {
-                priorPaidSum = priorPending.reduce((sum, p) => sum + p.amountPaise, 0);
-                await tx.payment.updateMany({
-                  where: {
-                    bookingId: { in: settleAdditionalBookingIds },
-                    status: 'PENDING',
-                  },
-                  data: {
-                    status: 'COMPLETED',
-                    method: settlePaymentMethod === 'SPLIT' ? 'OTHER' : chosenMethod,
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Desk tab settled (${settlePaymentMethod === 'SPLIT' ? 'Split payment' : chosenMethod}) in combined bill by ${staffName}`,
-                  },
-                });
-
-                for (const pp of priorPending) {
-                  if (pp.amountPaise > 0) {
-                    await tx.customerProfile.updateMany({
-                      where: { userId: pp.userId },
-                      data: { totalSpent: { increment: pp.amountPaise } },
-                    });
-                  }
-                }
-              }
-            }
-
-            const totalDueAtDesk = checkout.duePaise + priorPaidSum;
-
-            if (settlePaymentMethod === 'SPLIT') {
-              const cashPaise = splitCashPaise || 0;
-              const upiPaise = splitUpiPaise || 0;
-              if (cashPaise + upiPaise !== totalDueAtDesk) {
-                throw new ValidationError(`Split amounts (Cash ₹${(cashPaise / 100).toFixed(2)} + UPI ₹${(upiPaise / 100).toFixed(2)}) must equal total bill ₹${(totalDueAtDesk / 100).toFixed(2)}.`);
-              }
-
-              if (cashPaise > 0) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: fallbackBooking.id,
-                    userId: fallbackBooking.userId,
-                    amountPaise: cashPaise,
-                    method: 'CASH',
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Split payment: Cash portion (₹${(cashPaise / 100).toFixed(2)}) collected by ${staffName}`,
-                  },
-                });
-              }
-
-              if (upiPaise > 0) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: fallbackBooking.id,
-                    userId: fallbackBooking.userId,
-                    amountPaise: upiPaise,
-                    method: 'UPI',
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Split payment: UPI/GPay portion (₹${(upiPaise / 100).toFixed(2)}) collected by ${staffName}`,
-                  },
-                });
-              }
-
-              if (checkout.duePaise > 0) {
-                await tx.customerProfile.updateMany({
-                  where: { userId: fallbackBooking.userId },
-                  data: { totalSpent: { increment: checkout.duePaise } },
-                });
-              }
-            } else if (
+            if (
               settlePaymentMethod === 'SYNDICATE_PASS' ||
               (!settlePaymentMethod && Boolean(
                 fallbackBooking.membershipPlanName ||
@@ -695,6 +751,14 @@ export async function POST(req: NextRequest) {
                 ))
               ))
             ) {
+              if (payments.some((p) => p.status === 'PENDING')) {
+                try {
+                  await tx.payment.deleteMany({ where: { bookingId: fallbackBooking.id, status: 'PENDING' } });
+                } catch {
+                  await tx.payment.updateMany({ where: { bookingId: fallbackBooking.id, status: 'PENDING' }, data: { status: 'FAILED' } });
+                }
+              }
+
               const activePass = await getGamerActivePass({
                 userId: fallbackBooking.userId,
                 phone: fallbackBooking.customerPhone,
@@ -756,25 +820,23 @@ export async function POST(req: NextRequest) {
                 },
               });
             } else {
-              if (checkout.duePaise > 0) {
-                await tx.payment.create({
-                  data: {
-                    bookingId: fallbackBooking.id,
-                    userId: fallbackBooking.userId,
-                    amountPaise: checkout.duePaise,
-                    method: chosenMethod,
-                    status: 'COMPLETED',
-                    paidAt: new Date(),
-                    recordedByStaffId: staffSession.userId,
-                    notes: `Final session checkout collected via ${chosenMethod} by ${staffName}; final price ₹${(checkout.finalPricePaise / 100).toFixed(2)}`,
-                  },
-                });
-
-                await tx.customerProfile.updateMany({
-                  where: { userId: fallbackBooking.userId },
-                  data: { totalSpent: { increment: checkout.duePaise } },
-                });
-              }
+              settlementMeta = await settleDeskOrPartialCheckout({
+                tx,
+                bookingId: fallbackBooking.id,
+                userId: fallbackBooking.userId,
+                bookingNotes: fallbackBooking.notes,
+                stationName: (targetStation || fallbackBooking.station)?.name || 'station',
+                currentDuePaise: checkout.duePaise,
+                finalPricePaise: checkout.finalPricePaise,
+                currentPendingPaymentIds: payments.filter((p) => p.status === 'PENDING').map((p) => p.id),
+                settlePaymentMethod,
+                payNowPaise,
+                splitCashPaise,
+                splitUpiPaise,
+                settleAdditionalBookingIds,
+                staffUserId: staffSession.userId,
+                staffName,
+              });
             }
           }
         }
@@ -798,22 +860,26 @@ export async function POST(req: NextRequest) {
               overtimePaise,
               finalPricePaise: checkout.finalPricePaise,
               discountPaise: checkout.discountPaise,
+              collectedNowPaise: settlementMeta.collectedPaise,
+              remainingPendingPaise: settlementMeta.remainingPendingPaise,
               staffName,
               transferTab: Boolean(transferTab),
             },
           },
         }).catch(() => {});
 
-        return checkout;
+        return { ...checkout, ...settlementMeta };
       });
 
       return apiSuccess({
         transferred: Boolean(transferTab),
-        isPending: settlePaymentMethod === 'PENDING',
+        isPending: settlePaymentMethod === 'PENDING' || fallbackResult.remainingPendingPaise > 0,
         message: settlePaymentMethod === 'PENDING'
           ? `Booking on ${targetStation?.name || 'station'} concluded. Station is now Available. Payment of ₹${(fallbackResult.duePaise / 100).toFixed(2)} moved to Pending payments.`
           : transferTab
           ? `Booking on ${targetStation?.name || 'station'} concluded and station is now Available! Open tab preserved for next game.`
+          : fallbackResult.remainingPendingPaise > 0
+          ? `Booking concluded on ${targetStation?.name || 'station'}. Collected ₹${(fallbackResult.collectedPaise / 100).toFixed(2)}; ₹${(fallbackResult.remainingPendingPaise / 100).toFixed(2)} kept in Pending.`
           : `Booking on ${targetStation?.name || 'station'} concluded at ₹${(fallbackResult.finalPricePaise / 100).toFixed(2)}. Station is now Available.`,
         extraMinutes: overtimeMinutes,
         overtimePaise,
