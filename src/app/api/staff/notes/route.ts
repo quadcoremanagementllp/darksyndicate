@@ -15,8 +15,13 @@ const createNoteSchema = z.object({
 
 const patchNoteSchema = z.object({
   noteId: z.string().min(1, 'Note ID is required'),
-  status: z.enum(['PENDING', 'SEATED', 'COMPLETED', 'CANCELLED']),
-  note: z.string().trim().max(1000).optional(),
+  status: z.enum(['PENDING', 'SEATED', 'COMPLETED', 'CANCELLED']).optional(),
+  customerName: z.string().trim().min(1, 'Customer name is required').max(100).optional(),
+  timeSlot: z.string().trim().min(1, 'Time is required').max(50).optional(),
+  phone: z.string().trim().max(20).optional().nullable(),
+  stationPreference: z.string().trim().max(100).optional().nullable(),
+  playerCount: z.number().int().min(1).max(20).optional(),
+  note: z.string().trim().max(1000).optional().nullable(),
 });
 
 const deleteNoteSchema = z.object({
@@ -110,8 +115,13 @@ export async function PATCH(req: NextRequest) {
     const updated = await prisma.staffQuickNote.update({
       where: { id: data.noteId },
       data: {
-        status: data.status,
-        ...(data.note !== undefined ? { note: data.note } : {}),
+        ...(data.status !== undefined ? { status: data.status } : {}),
+        ...(data.customerName !== undefined ? { customerName: data.customerName } : {}),
+        ...(data.timeSlot !== undefined ? { timeSlot: data.timeSlot } : {}),
+        ...(data.phone !== undefined ? { phone: data.phone || null } : {}),
+        ...(data.stationPreference !== undefined ? { stationPreference: data.stationPreference || null } : {}),
+        ...(data.playerCount !== undefined ? { playerCount: data.playerCount } : {}),
+        ...(data.note !== undefined ? { note: data.note || null } : {}),
       },
     });
 

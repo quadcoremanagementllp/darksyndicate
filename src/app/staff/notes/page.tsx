@@ -19,6 +19,7 @@ import {
   Filter,
   AlertCircle,
   X,
+  Pencil,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/Toast';
 import { useAuth } from '@/hooks/useAuth';
@@ -47,6 +48,7 @@ export default function StaffQuickNotesPage() {
   const [filterTab, setFilterTab] = useState<'ACTIVE' | 'SEATED' | 'ALL'>('ACTIVE');
   const [searchQuery, setSearchQuery] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
 
   // Form State
   const [customerName, setCustomerName] = useState('');
@@ -109,8 +111,41 @@ export default function StaffQuickNotesPage() {
     setTimeSlot(timeFormatted);
   };
 
-  // Create Note
-  const handleCreateNote = async (e: React.FormEvent) => {
+  const resetFormAndClose = () => {
+    setCustomerName('');
+    setTimeSlot('');
+    setPhone('');
+    setStationPreference('PS5');
+    setPlayerCount(1);
+    setNoteText('');
+    setEditingNoteId(null);
+    setShowCreateModal(false);
+  };
+
+  const openCreateModal = () => {
+    setCustomerName('');
+    setTimeSlot('');
+    setPhone('');
+    setStationPreference('PS5');
+    setPlayerCount(1);
+    setNoteText('');
+    setEditingNoteId(null);
+    setShowCreateModal(true);
+  };
+
+  const openEditModal = (item: QuickNote) => {
+    setCustomerName(item.customerName);
+    setTimeSlot(item.timeSlot);
+    setPhone(item.phone || '');
+    setStationPreference(item.stationPreference || 'PS5');
+    setPlayerCount(item.playerCount || 1);
+    setNoteText(item.note || '');
+    setEditingNoteId(item.id);
+    setShowCreateModal(true);
+  };
+
+  // Create or Edit Note
+  const handleSaveNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customerName.trim()) {
       toast.error('Please enter customer name');
@@ -123,29 +158,35 @@ export default function StaffQuickNotesPage() {
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/staff/notes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          customerName: customerName.trim(),
-          timeSlot: timeSlot.trim(),
-          phone: phone.trim() || null,
-          stationPreference: stationPreference || null,
-          playerCount: Number(playerCount) || 1,
-          note: noteText.trim() || null,
-        }),
-      });
+      const payload = {
+        customerName: customerName.trim(),
+        timeSlot: timeSlot.trim(),
+        phone: phone.trim() || null,
+        stationPreference: stationPreference || null,
+        playerCount: Number(playerCount) || 1,
+        note: noteText.trim() || null,
+      };
+
+      const res = editingNoteId
+        ? await fetch('/api/staff/notes', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ noteId: editingNoteId, ...payload }),
+          })
+        : await fetch('/api/staff/notes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
 
       const json = await res.json();
       if (res.ok && json.success) {
-        toast.success(`Quick note saved for ${customerName}`);
-        // Reset form
-        setCustomerName('');
-        setTimeSlot('');
-        setPhone('');
-        setNoteText('');
-        setPlayerCount(1);
-        setShowCreateModal(false);
+        toast.success(
+          editingNoteId
+            ? `Quick note updated for ${customerName.trim()}`
+            : `Quick note saved for ${customerName.trim()}`
+        );
+        resetFormAndClose();
         fetchNotes(filterTab, true);
       } else {
         toast.error(json.error?.message || 'Failed to save note');
@@ -235,7 +276,7 @@ export default function StaffQuickNotesPage() {
 
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-ds-accent text-ds-darker font-heading font-bold text-xs uppercase tracking-wider hover:bg-ds-accent-hover transition-all shadow-lg shadow-ds-accent/20 cursor-pointer active:scale-95"
           >
             <Plus className="w-4 h-4" />
@@ -320,7 +361,7 @@ export default function StaffQuickNotesPage() {
           </p>
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-ds-surface-2 border border-ds-accent/40 text-ds-ice text-xs font-heading font-bold uppercase tracking-wider hover:bg-ds-accent hover:text-ds-darker transition-all cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -434,6 +475,15 @@ export default function StaffQuickNotesPage() {
 
                     <button
                       type="button"
+                      onClick={() => openEditModal(item)}
+                      className="p-1.5 rounded-lg text-ds-text-dim hover:text-ds-ice hover:bg-ds-accent/15 transition-all cursor-pointer"
+                      title="Edit note"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => handleDeleteNote(item.id, item.customerName)}
                       className="p-1.5 rounded-lg text-ds-text-dim hover:text-rose-400 hover:bg-rose-500/10 transition-all cursor-pointer"
                       title="Delete note"
@@ -458,19 +508,19 @@ export default function StaffQuickNotesPage() {
                   <ClipboardList className="w-4 h-4 text-ds-accent" />
                 </div>
                 <h2 className="font-heading font-black text-lg uppercase tracking-wider text-white">
-                  Add Quick Note
+                  {editingNoteId ? 'Edit Quick Note' : 'Add Quick Note'}
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={resetFormAndClose}
                 className="p-1.5 rounded-lg text-ds-text-dim hover:text-white hover:bg-ds-surface-2 transition-all cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateNote} className="space-y-4">
+            <form onSubmit={handleSaveNote} className="space-y-4">
               {/* Customer Name */}
               <div>
                 <label className="block text-xs font-heading font-bold uppercase tracking-wider text-ds-text-muted mb-1.5">
@@ -615,7 +665,7 @@ export default function StaffQuickNotesPage() {
               <div className="pt-3 border-t border-ds-border flex items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setShowCreateModal(false)}
+                  onClick={resetFormAndClose}
                   className="px-4 py-2.5 rounded-xl bg-ds-surface-2 border border-ds-border text-xs font-heading font-bold uppercase tracking-wider text-ds-text-muted hover:text-white transition-all cursor-pointer"
                 >
                   Cancel
@@ -625,7 +675,7 @@ export default function StaffQuickNotesPage() {
                   disabled={submitting}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-ds-accent text-ds-darker font-heading font-bold text-xs uppercase tracking-wider hover:bg-ds-accent-hover transition-all shadow-lg shadow-ds-accent/20 cursor-pointer active:scale-95 disabled:opacity-50"
                 >
-                  {submitting ? 'Saving...' : 'Save Quick Note'}
+                  {submitting ? 'Saving...' : editingNoteId ? 'Save Changes' : 'Save Quick Note'}
                 </button>
               </div>
             </form>

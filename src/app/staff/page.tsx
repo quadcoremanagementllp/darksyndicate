@@ -136,6 +136,7 @@ export default function StaffStationGridPage() {
   const [walkInInitialCustomerPhone, setWalkInInitialCustomerPhone] = useState<string | undefined>(undefined);
   const [walkInInitialCategory, setWalkInInitialCategory] = useState<string | undefined>(undefined);
   const [walkInInitialPlayerCount, setWalkInInitialPlayerCount] = useState<number | undefined>(undefined);
+  const [pendingQuickNoteId, setPendingQuickNoteId] = useState<string | null>(null);
   const [walkInLinkedPriorTab, setWalkInLinkedPriorTab] = useState<{
     bookingId: string;
     stationName: string;
@@ -237,13 +238,9 @@ export default function StaffStationGridPage() {
       const cleanUrl = window.location.pathname;
       window.history.replaceState({}, '', cleanUrl);
 
-      // If a quick note ID was passed, mark note as SEATED in background
+      // Remember the quick note ID until booking is confirmed (never mark SEATED on modal open)
       if (qNoteId) {
-        fetch('/api/staff/notes', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ noteId: qNoteId, status: 'SEATED' }),
-        }).catch(() => {});
+        setPendingQuickNoteId(qNoteId);
       }
     }
   }, []);
@@ -1137,6 +1134,7 @@ export default function StaffStationGridPage() {
           setWalkInInitialCustomerPhone(undefined);
           setWalkInInitialCategory(undefined);
           setWalkInInitialPlayerCount(undefined);
+          setPendingQuickNoteId(null);
           setWalkInLinkedPriorTab(null);
         }}
         stations={stations}
@@ -1146,7 +1144,18 @@ export default function StaffStationGridPage() {
         initialCategory={walkInInitialCategory}
         initialPlayerCount={walkInInitialPlayerCount}
         linkedPriorTab={walkInLinkedPriorTab}
-        onSuccess={loadData}
+        onSuccess={() => {
+          if (pendingQuickNoteId) {
+            const noteIdToSeat = pendingQuickNoteId;
+            setPendingQuickNoteId(null);
+            fetch('/api/staff/notes', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ noteId: noteIdToSeat, status: 'SEATED' }),
+            }).catch(() => {});
+          }
+          loadData();
+        }}
       />
 
       {/* ─── BOOKING MODE SELECTION MODAL (Live Walk-In vs Pre-Booking) ─── */}
